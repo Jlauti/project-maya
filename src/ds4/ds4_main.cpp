@@ -2129,6 +2129,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (dc != nullptr && d_off > 0)
             std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n", dc->text().c_str());
         prof_line(s_dec, s);   // DS4_PROF: this request's decode (the CLI's line, a request at a time)
+        if (std::getenv("DS4_DECODE_STATS") != nullptr) {   // (local, ERNIE campaign: the CLI's host breakdown a request)
+            const double fed = std::max<double>(1.0, (double) (s.tokens - s_dec.tokens));
+            const double pt = std::max<double>(1.0, (double) produced);
+            std::fprintf(stderr, "maya ds4 serve: decode per token (DS4_DECODE_STATS): layers %.2f ms (routing waits %.2f, "
+                                 "CPU lane %.2f, the rest host launches), head wait %.2f; %lld produced, %.0f fed, %.1f "
+                                 "CPU-lane experts and %.1f helper experts a fed token; the prompt: layers %.0f ms, head "
+                                 "wait %.0f, CPU lane %.0f, routing waits %.0f\n",
+                         (s.layer_ms - s_dec.layer_ms) / pt, (s.gpu_wait_ms - s_dec.gpu_wait_ms) / pt,
+                         (s.cpu_ms - s_dec.cpu_ms) / pt, (s.head_ms - s_dec.head_ms) / pt, produced, fed,
+                         (double) (s.cpu_experts - s_dec.cpu_experts) / fed,
+                         (double) (s.helper_experts - s_dec.helper_experts) / fed, sd.layer_ms - s0.layer_ms,
+                         sd.head_ms - s0.head_ms, sd.cpu_ms - s0.cpu_ms, sd.gpu_wait_ms - s0.gpu_wait_ms);
+        }
         m.save_profile();
     }
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>).  GEN lines carry rid=<id>, and every

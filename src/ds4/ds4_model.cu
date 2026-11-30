@@ -24703,7 +24703,11 @@ struct Model::Impl {
         const int D = g.dim, FI = g.inter;
         if (!mv(d, {job(l.dw1, d.x, d.e_dg, T, D, FI), job(l.dw3, d.x, d.e_du, T, D, FI)}, err)) return false;
         situ_mul(d.e_dg, d.e_du, (size_t) T * FI, g.situ_b, g.situ_l, d.e_dh, d.st);
-        return mv(d, {job(l.dw2, d.e_dh, d.moe_out, T, FI, D)}, err);
+        if (!mv(d, {job(l.dw2, d.e_dh, d.moe_out, T, FI, D)}, err)) return false;
+        prof_mark(d, 2);
+        prof_mark(d, 3);
+        prof_mark(d, 4);
+        return true;
     }
     // the latent MoE, host-routed: the routers and fc1 on the device, the picks to the host, the shared expert while the
     // host groups them, the VRAM experts' GEMVs over their gathered latent rows, the CPU lane's, their weighted sum,
@@ -24730,6 +24734,7 @@ struct Model::Impl {
         if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
         situ_mul(d.sg, d.su, (size_t) T * FF, g.situ_b, g.situ_l, d.sh, s);
         if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+        prof_mark(d, 2);
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         if (lead) st.gpu_wait_ms += now_ms() - tw;
@@ -24907,6 +24912,7 @@ struct Model::Impl {
                                 FFm, E));
             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
         }
+        prof_mark(d, 3);
         if (!ents.empty() || rx_go) {
             const double tc = now_ms();
             std::fill(h_part, h_part + (size_t) T * E, 0.0f);
@@ -24971,6 +24977,7 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(d.e_cpu, h_part, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
         }
+        prof_mark(d, 4);
         ernie_combine(d.e_ed, cm, ents.empty() && !rx_go ? nullptr : d.e_cpu, T, E, d.e_latsum, s);
         if (tp) allreduce(d.e_latsum, T * E, groups[(size_t) L0.grp].ar, mi, ++d.ar_seq, d.xcnt, s);   // (local, TP)
         Finish fl;
@@ -24998,6 +25005,7 @@ struct Model::Impl {
             err = "ERNIE-5.5: a multi step is not covered yet";
             return false;
         }
+        prof_mark(d, 0);   // (DS4_PROF, local: ERNIE's decode by stage as DeepSeek's)
         // the attention: this block's pre / post / comb from the streams (the RMS's epsilon outside the root: -eps)
         hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
         hc_split(d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, d.a_pre, d.a_post, d.a_comb, s);
@@ -25007,6 +25015,7 @@ struct Model::Impl {
         hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
+        prof_mark(d, 1);
         // the FFN
         hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
         hc_split(d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, d.f_pre, d.f_post, d.f_comb, s);
@@ -25014,6 +25023,7 @@ struct Model::Impl {
         if (!(l.n_exp == 0 ? ernie_dense(l, d, T, err) : ernie_moe(L0, mi, d, T, err))) return false;
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
+        prof_mark(d, 5);
         return true;
     }
 
