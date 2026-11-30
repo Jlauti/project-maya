@@ -5462,6 +5462,53 @@ __global__ void __launch_bounds__(256) vha_mix_kernel(float* __restrict__ o, con
     }
 }
 
+// (local, maya-ernie-opt) VHA in register tiles: a block a token's 64 columns of every head (as above), a thread 4 heads
+// x 4 columns - the matrix transposed in shared memory, two float4 reads a 16 multiply-adds; each output's sum over q
+// in the same order as the kernel above (the same bits)
+__global__ void __launch_bounds__(256) vha_mix4_kernel(float* __restrict__ o, const float* __restrict__ m, int H, int D,
+                                                       size_t ld_t, size_t ld_h) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) float tile[64][kVhaCols];
+    __shared__ __align__(16) float mt[64][64];   // [q][h] = m[h][q]
+    const int t = blockIdx.y, c0 = blockIdx.x * kVhaCols;
+    float* ot = o + (size_t) t * ld_t;
+    for (int i = threadIdx.x; i < 64 * kVhaCols; i += blockDim.x) {
+        const int h = i / kVhaCols, c = i % kVhaCols;
+        tile[h][c] = h < H && c0 + c < D ? ot[(size_t) h * ld_h + c0 + c] : 0.0f;
+    }
+    for (int i = threadIdx.x; i < 64 * 64; i += blockDim.x) {   // (consecutive threads: consecutive h, no bank conflicts)
+        const int qq = i / 64, h = i % 64;
+        mt[qq][h] = h < H && qq < H ? m[h * H + qq] : 0.0f;
+    }
+    __syncthreads();
+    const int hg = threadIdx.x / 16, cg = threadIdx.x % 16;
+    float a[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) a[i][j] = 0.0f;
+    for (int qq = 0; qq < H; ++qq) {
+        const float4 mv = *(const float4*) &mt[qq][hg * 4];
+        const float4 tv = *(const float4*) &tile[qq][cg * 4];
+        const float mm[4] = {mv.x, mv.y, mv.z, mv.w}, tt[4] = {tv.x, tv.y, tv.z, tv.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) a[i][j] = fmaf(mm[i], tt[j], a[i][j]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int h = hg * 4 + i;
+        if (h >= H) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = c0 + cg * 4 + j;
+            if (c < D) ot[(size_t) h * ld_h + c] = a[i][j];
+        }
+    }
+}
+
 __global__ void sigmoid_mul_kernel(float* __restrict__ x, const float* __restrict__ gate, size_t n) {
     pdl_wait();
     pdl_trigger();
@@ -5601,6 +5648,134 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
     }
 }
 
+// ERNIE-5.5's MLA attention on RDNA 3 / 4's matrix cores (DS4_MLA_WMMA=0: the kernel above): sparse_attn_wmma_kernel's
+// scheme - 16 heads of one query a block, each tile of 16 key rows staged once as BF16 (the cache's rows as they are),
+// the query and the probabilities each a BF16 high and low part (two products: ~16 bits of mantissa), the online
+// softmax a thread a (head, row), the sink in the denominator - over rows of kvl + rope = 576 values: the dots' 36
+// steps of 16 dimensions 5 a warp for warps 0-3, 4 for 4-7 (their parts summed in shared memory in warp order), the
+// weighted sums' 512 output dimensions 64 a warp.  Within rounding of the scalar kernel (local, maya-ernie-opt)
+constexpr int kMlaWRow = 576, kMlaWTS = kMlaWRow + 8;   // (the tile's row stride: 1168 bytes, 16-byte aligned)
+__global__ void __launch_bounds__(kThreads) mla_attn_wmma_kernel(const float* __restrict__ qa, const uint16_t* __restrict__ cache,
+                                                                 int H, int pos0, const int* __restrict__ sel, int sel_stride,
+                                                                 const int* __restrict__ nsel, const float* __restrict__ sink,
+                                                                 float scale, float* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(DS4_ATTN_WMMA)
+    constexpr int R = 16, V = 512, RU = kMlaWRow / 8;   // (RU: a row's uint4s)
+    const int hb = blockIdx.x * R, t = blockIdx.y;
+    const int lt = threadIdx.x, lane = lt & 31, wp = lt >> 5, m16 = lane & 15, hi = lane >> 4;
+    const int total = sel != nullptr ? nsel[t] : pos0 + t + 1;
+    __shared__ __align__(16) uint16_t tile[R * kMlaWTS];
+    __shared__ float sp[kThreads / 32][R * R];
+    __shared__ float pr[R * R];
+    __shared__ int keys[R];
+    __shared__ float m_run[R], den[R], tsc[R];
+    const int ks0 = wp * 4 + min(wp, 4), nks = wp < 4 ? 5 : 4;   // this warp's steps of 16 dimensions
+    ds4_s16 qa_[5], qb_[5];   // A of the dots: head hb + m16, dimensions (ks0 + kk) * 16 .. + 15
+    {
+        const float* qh = qa + ((size_t) t * H + hb + m16) * kMlaWRow;
+#pragma unroll
+        for (int kk = 0; kk < 5; ++kk)
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const float v = kk < nks ? qh[(ks0 + kk) * 16 + e] : 0.0f;
+                const uint16_t h = f2bf_rn(v);
+                qa_[kk][e] = (short) h;
+                qb_[kk][e] = (short) f2bf_rn(v - bf16f(h));
+            }
+    }
+    if (lt < R) {
+        m_run[lt] = -1e30f;
+        den[lt] = 0.0f;
+    }
+    ds4_f8 acc[4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) acc[nt] = ds4_f8{};
+    for (int t0 = 0; t0 < total; t0 += R) {
+        const int n = min(R, total - t0);
+        if (lt < R) keys[lt] = lt < n ? (sel != nullptr ? sel[(size_t) t * sel_stride + t0 + lt] : t0 + lt) : -1;
+        __syncthreads();
+        for (int i = lt; i < R * RU; i += kThreads) {
+            const int r = i / RU, c = i % RU;
+            uint4* dst = (uint4*) (tile + r * kMlaWTS) + c;
+            *dst = r < n ? ((const uint4*) (cache + (size_t) keys[r] * kMlaWRow))[c] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+        ds4_f8 sc = {};
+#pragma unroll
+        for (int kk = 0; kk < 5; ++kk) {   // B: row m16, dimensions (ks0 + kk) * 16 .. + 15
+            if (kk >= nks) break;
+            const uint4* kr = (const uint4*) (tile + m16 * kMlaWTS + (ks0 + kk) * 16);
+            const uint4 x0 = kr[0], x1 = kr[1];
+            const uint32_t w[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            ds4_s16 kb;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kb[2 * e] = (short) (w[e] & 0xffffu);
+                kb[2 * e + 1] = (short) (w[e] >> 16);
+            }
+            sc = attn_wmma(qa_[kk], kb, sc);
+            sc = attn_wmma(qb_[kk], kb, sc);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sp[wp][attn_wmma_row(i, hi) * R + m16] = sc[i];
+        __syncthreads();
+        {   // thread (head e / 16, row e % 16): the tile's score, the head's running max and denominator
+            const int e = lt, h = e >> 4, r = e & 15;
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kThreads / 32; ++w) v += sp[w][e];
+            v = r < n ? v * scale : -INFINITY;
+            float mx = v;
+#pragma unroll
+            for (int k = 8; k >= 1; k >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, k));
+            const float m_old = m_run[h], m_new = fmaxf(m_old, mx);
+            const float p = r < n ? expf(v - m_new) : 0.0f;
+            float sum = p;
+#pragma unroll
+            for (int k = 8; k >= 1; k >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, k);
+            pr[h * R + r] = p;
+            if (r == 0) {
+                const float ts = expf(m_old - m_new);
+                tsc[h] = ts;
+                den[h] = den[h] * ts + sum;
+                m_run[h] = m_new;
+            }
+        }
+        __syncthreads();
+        ds4_s16 pa, pb;   // A of the weighted sums: head m16's probabilities of the tile's rows
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float p = pr[m16 * R + r];
+            const uint16_t h = f2bf_rn(p);
+            pa[r] = (short) h;
+            pb[r] = (short) f2bf_rn(p - bf16f(h));
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {   // B: output dimension wp * 64 + nt * 16 + m16 of the tile's rows
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[nt][i] *= tsc[attn_wmma_row(i, hi)];
+            const uint16_t* vc = tile + wp * 64 + nt * 16 + m16;
+            ds4_s16 vb;
+#pragma unroll
+            for (int r = 0; r < R; ++r) vb[r] = (short) vc[r * kMlaWTS];
+            acc[nt] = attn_wmma(pa, vb, acc[nt]);
+            acc[nt] = attn_wmma(pb, vb, acc[nt]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = attn_wmma_row(i, hi);
+            const float dn = den[h] + expf(sink[hb + h] - m_run[h]);
+            out[((size_t) t * H + hb + h) * V + wp * 64 + nt * 16 + m16] = acc[nt][i] / dn;
+        }
+#endif
+}
+
 // the latent attention's output back out (W_uv: [H][v][kvl] BF16): o [T][H][kvl] -> y [T][H][v]; a warp an output
 __global__ void __launch_bounds__(256) mla_vup_kernel(const float* __restrict__ o, const uint16_t* __restrict__ wuv, int H,
                                                       int kvl, int v, float* __restrict__ y) {
@@ -5618,6 +5793,68 @@ __global__ void __launch_bounds__(256) mla_vup_kernel(const float* __restrict__ 
         a = warp_sum(a);
         if (lane == 0) y[((size_t) t * H + h) * v + e] = a;
     }
+}
+
+// (local, maya-ernie-opt) W_uv on RDNA 3 / 4's matrix cores for a prompt's slab: y [T][H][v] = o [T][H][kvl] W_uv[h]^T;
+// a block a head and 32 queries (two tiles of 16), warp w output columns w * 32 .. + 31 (two tiles of 16); A the
+// queries' latent rows as a BF16 high and low part, B W_uv's rows as they are (BF16: column e's 16 values contiguous)
+constexpr int kVupT = 32;
+__global__ void __launch_bounds__(kThreads) mla_vup_wmma_kernel(const float* __restrict__ o, const uint16_t* __restrict__ wuv,
+                                                                int T, int H, int kvl, int v, float* __restrict__ y) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(DS4_ATTN_WMMA)
+    const int h = blockIdx.x, tb = blockIdx.y * kVupT;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, m16 = lane & 15, hi = lane >> 4;
+    const uint16_t* wh = wuv + (size_t) h * v * kvl;
+    ds4_f8 acc[2][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b) acc[a][b] = ds4_f8{};
+    for (int k0 = 0; k0 < kvl; k0 += 16) {
+        ds4_s16 ah[2], al[2];   // A: query tb + mt * 16 + m16, latent dimensions k0 .. + 15
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int tq = tb + mt * 16 + m16;
+            const float* orow = o + ((size_t) min(tq, T - 1) * H + h) * kvl + k0;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const float x = tq < T ? orow[e] : 0.0f;
+                const uint16_t b = f2bf_rn(x);
+                ah[mt][e] = (short) b;
+                al[mt][e] = (short) f2bf_rn(x - bf16f(b));
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {   // B: output column wp * 32 + nt * 16 + m16
+            const int e = wp * 32 + nt * 16 + m16;
+            const uint4* wr = (const uint4*) (wh + (size_t) min(e, v - 1) * kvl + k0);
+            const uint4 x0 = wr[0], x1 = wr[1];
+            const uint32_t ww[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            ds4_s16 bb;
+#pragma unroll
+            for (int q2 = 0; q2 < 8; ++q2) {
+                bb[2 * q2] = (short) (ww[q2] & 0xffffu);
+                bb[2 * q2 + 1] = (short) (ww[q2] >> 16);
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                acc[mt][nt] = attn_wmma(ah[mt], bb, acc[mt][nt]);
+                acc[mt][nt] = attn_wmma(al[mt], bb, acc[mt][nt]);
+            }
+        }
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tq = tb + mt * 16 + attn_wmma_row(i, hi), e = wp * 32 + nt * 16 + m16;
+                if (tq < T && e < v) y[((size_t) tq * H + h) * v + e] = acc[mt][nt][i];
+            }
+#endif
 }
 
 // the latent MoE's routed sum: out[t] = sum_j w[t][j] ed[row[t][j]] (+ cpu[t]), rows E apart
@@ -5735,6 +5972,69 @@ __global__ void __launch_bounds__(256) ix_score_kernel(const float* __restrict__
         __syncwarp();
     }
 }
+
+// (local, maya-ernie-opt) the DSA indexer's scores on RDNA 3's matrix cores: scores[t][s] = sum_h relu(q[t][h] . keys[s])
+// w[t][h], s < n[t] - v_wmma_f32_16x16x16_f16, A a warp's 16 heads (FP16 of the F32 query), B 16 keys as they are
+// (FP16); a block a query and kIxWKeys keys, warp w heads (w % 4) * 16 .. + 15 of the even (w < 4) or odd 16-key tile
+// of each 32; the heads' relu-weighted sum within a warp, then over its four head tiles in shared memory
+#if defined(MAYA_USE_HIP) && defined(__GFX11__)
+#define DS4_IX_WMMA 1
+typedef _Float16 ds4_h16 __attribute__((ext_vector_type(16)));
+typedef float ds4_ixf8 __attribute__((ext_vector_type(8)));
+#endif
+constexpr int kIxWKeys = 1024;
+__global__ void __launch_bounds__(256) ix_score_wmma_kernel(const float* __restrict__ q, const float* __restrict__ w, int H,
+                                                            const __half* __restrict__ keys, const int* __restrict__ n,
+                                                            float* __restrict__ out, long long out_stride) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(DS4_IX_WMMA)
+    const int t = blockIdx.y, sb = blockIdx.x * kIxWKeys, nt = n[t];
+    if (sb >= nt) return;
+    const int lt = threadIdx.x, lane = lt & 31, wp = lt >> 5, m16 = lane & 15, hi = lane >> 4;
+    const int ht = wp & 3, par = wp >> 2;
+    __shared__ float red[2][4][16];
+    ds4_h16 qa[8];   // A: head ht * 16 + m16, dimensions k * 16 .. + 15
+    {
+        const int h = ht * 16 + m16;
+        const float* qh = q + ((size_t) t * H + min(h, H - 1)) * 128;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+#pragma unroll
+            for (int e = 0; e < 16; ++e) qa[k][e] = (_Float16) (h < H ? qh[k * 16 + e] : 0.0f);
+    }
+    float wv[8];   // the weights of this lane's 8 heads of D: head ht * 16 + 2 i + hi
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int h = ht * 16 + 2 * i + hi;
+        wv[i] = h < H ? w[(size_t) t * 64 + h] : 0.0f;
+    }
+    const int se = min(nt, sb + kIxWKeys);
+    for (int s0 = sb; s0 < se; s0 += 32) {
+        const int sk = min(s0 + par * 16 + m16, nt - 1);   // (past the end: a valid row, its score not written)
+        const uint4* kr = (const uint4*) (keys + (size_t) sk * 128);
+        ds4_ixf8 c = {};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint4 x[2] = {kr[2 * k], kr[2 * k + 1]};
+            ds4_h16 kb;
+            __builtin_memcpy(&kb, x, sizeof kb);
+            c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[k], kb, c);
+        }
+        float v = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v = fmaf(fmaxf(c[i], 0.0f), wv[i], v);
+        v += __shfl_xor_sync(0xffffffffu, v, 16);
+        if (hi == 0) red[par][ht][m16] = v;
+        __syncthreads();
+        if (lt < 32) {
+            const int pp = lt >> 4, j = lt & 15, sidx = s0 + pp * 16 + j;
+            if (sidx < se) out[(size_t) t * out_stride + sidx] = red[pp][0][j] + red[pp][1][j] + red[pp][2][j] + red[pp][3][j];
+        }
+        __syncthreads();
+    }
+#endif
+}
 // a query's keys: its indexer picks (sel[t][0 .. k[t])), then the window's positions; nsel[t] their count
 __global__ void sel_window_kernel(int* __restrict__ sel, int stride, const ErnieSel c, int win, int* __restrict__ nsel) {
     pdl_wait();
@@ -5824,8 +6124,32 @@ void ix_key(const float* k, const float* w, const float* b, int T, int rope, int
 void ix_query(float* q, int T, int H, int rope, int pos0, const float* freqs, cudaStream_t s) {
     if (T > 0) pdl_launch(ix_query_kernel, dim3((unsigned) H, (unsigned) T), 128, 0, s, q, H, rope, pos0, freqs);
 }
+// (local) ix_score_wmma_kernel's device: gfx11 (cached a device; the first yes a line on stderr)
+static bool ix_wmma_now() {
+#if defined(MAYA_USE_HIP)
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ? 2 : 1;
+        if (v == 2) std::fprintf(stderr, "ds4: CUDA%d ERNIE-5.5's indexer scores on the matrix cores (DS4_IX_WMMA=0: off)\n", dev);
+        known[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
+#else
+    return false;
+#endif
+}
 void ix_score(const float* q, const float* w, int T, int H, const uint16_t* keys, const int* n, int nmax, float* out,
               long long out_stride, cudaStream_t s) {
+    static const bool ix_wmma_off = std::getenv("DS4_IX_WMMA") != nullptr && std::atoi(std::getenv("DS4_IX_WMMA")) == 0;
+    if (T > kAttnScratchT && nmax > 0 && H <= 64 && !ix_wmma_off && ix_wmma_now()) {   // (local: a prompt's rows)
+        pdl_launch(ix_score_wmma_kernel, dim3((unsigned) cdiv(nmax, kIxWKeys), (unsigned) T), 256, 0, s, q, w, H,
+                   (const __half*) keys, n, out, out_stride);
+        return;
+    }
     if (T > 0 && nmax > 0 && H <= 64)
         pdl_launch(ix_score_kernel, dim3((unsigned) cdiv(nmax, kIxKeys), (unsigned) T), 256, 0, s, q, w, H, (const __half*) keys, n, out,
                    out_stride);
@@ -5855,6 +6179,11 @@ void vha_mix(float* o, const float* m, int T, int H, int D, size_t ld_t, size_t 
         if (H > 64) std::fprintf(stderr, "ds4 vha_mix: %d heads (64 at most)\n", H);
         return;
     }
+    static const bool tiled_off = std::getenv("DS4_VHA_TILED") != nullptr && std::atoi(std::getenv("DS4_VHA_TILED")) == 0;
+    if (!tiled_off) {   // (local: register tiles, the same bits)
+        pdl_launch(vha_mix4_kernel, dim3((unsigned) cdiv(D, kVhaCols), (unsigned) T), 256, 0, s, o, m, H, D, ld_t, ld_h);
+        return;
+    }
     pdl_launch(vha_mix_kernel, dim3((unsigned) cdiv(D, kVhaCols), (unsigned) T), 256, 0, s, o, m, H, D, ld_t, ld_h);
 }
 void sigmoid_mul(float* x, const float* gate, size_t n, cudaStream_t s) {
@@ -5881,12 +6210,26 @@ bool mla_attn(const float* qa, const uint16_t* cache, int T, int H, int kvl, int
         std::fprintf(stderr, "ds4 mla_attn: %d keys of %d + %d not covered\n", max_keys, kvl, rope);
         return false;
     }
+    static const bool wmma_off = std::getenv("DS4_MLA_WMMA") != nullptr && std::atoi(std::getenv("DS4_MLA_WMMA")) == 0;
+    // (a prompt's slab, as the HCA layers' kAttnWmma: a decode step's few queries keep the head-a-block kernel's spread)
+    if (!wmma_off && T > kAttnScratchT && kvl == 512 && rope == 64 && H % 16 == 0 && attn_wmma_now()) {   // (local)
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "ds4: ERNIE-5.5's MLA attention on the matrix cores (DS4_MLA_WMMA=0: off)\n");
+        pdl_launch(mla_attn_wmma_kernel, dim3((unsigned) (H / 16), (unsigned) T), kThreads, 0, s, qa, cache, H, pos0, sel,
+                   sel_stride, nsel, sink, scale, out);
+        return true;
+    }
     pdl_launch(mla_attn_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, qa, cache, H, kvl, rope, pos0, sel, sel_stride,
                nsel, sink, scale, out);
     return true;
 }
 int mla_max_keys() { return kMlaKeys; }
 void mla_vup(const float* o, const uint16_t* wuv, int T, int H, int kvl, int v, float* y, cudaStream_t s) {
+    static const bool vup_off = std::getenv("DS4_MLA_VUP_WMMA") != nullptr && std::atoi(std::getenv("DS4_MLA_VUP_WMMA")) == 0;
+    if (!vup_off && T > kAttnScratchT && kvl % 16 == 0 && v % 32 == 0 && v <= 256 && attn_wmma_now()) {   // (local)
+        pdl_launch(mla_vup_wmma_kernel, dim3((unsigned) H, (unsigned) cdiv(T, kVupT)), kThreads, 0, s, o, wuv, T, H, kvl, v, y);
+        return;
+    }
     if (T > 0 && kvl <= 512) pdl_launch(mla_vup_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, o, wuv, H, kvl, v, y);
 }
 void ernie_combine(const float* ed, const ErnieCombine& c, const float* cpu, int T, int E, float* out, cudaStream_t s) {
