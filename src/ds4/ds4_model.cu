@@ -2517,6 +2517,10 @@ struct Model::Impl {
                 for (int dv = 0; dv < 2; ++dv)
                     for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
                 st.prof_rows += prof_T;
+                const int wb = spec_win ? 1 : 0;   // (DS4_WIN_PROF's buckets)
+                for (int dv = 0; dv < 2; ++dv)
+                    for (int i = 0; i < 6; ++i) st.wp_gpu[wb][dv][i] += dev_ms[dv][i];
+                ++st.wp_gpu_n[wb];
             }
             for (const ProfMark& m : prof_marks) prof_pool[(size_t) m.dev].push_back(m.ev);
             prof_marks.clear();
@@ -19173,6 +19177,7 @@ struct Model::Impl {
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
+        const double wv1 = now_ms();
         pp_mark(2);
         Dev& hd = devs[(size_t) head_dev];
         cudaSetDevice(hd.id);
@@ -19233,11 +19238,20 @@ struct Model::Impl {
             lp_pick(hd.logits, m + 1, tk, p0 + 1);
         }
         pp_mark(3);
+        const double wv2 = now_ms();   // (DS4_WIN_PROF)
         drafts_q = false;
         rollback(p0, T, m + 1);
         pp_mark(4);
+        const double wv3 = now_ms();
         if (!seed_drafter(p0, m + 1, 0, err)) return false;
         pp_mark(5);
+        if (wprof_on()) {
+            const double wv4 = now_ms();
+            st.wp_ms[1][4] += wv2 - wv1;
+            st.wp_ms[1][5] += wv3 - wv2;
+            st.wp_ms[1][6] += wv4 - wv3;
+            st.wp_ms[1][7] += wv4 - tv;
+        }
         accepted = m;
         st.drafts_offered += n;
         st.drafts_accepted += m;
@@ -23419,6 +23433,9 @@ struct Model::Impl {
                 return false;
             }
         const int64_t p0 = pos;
+        const double wf0 = now_ms();   // (DS4_WIN_PROF)
+        const double wwait0 = st.gpu_wait_ms, wcpu0 = st.cpu_ms;
+        const int64_t wce0 = st.cpu_experts, whe0 = st.helper_experts;
         slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
         for (int t = 0; t < T; ++t) {
             toks.push_back(tk[t]);
@@ -23446,6 +23463,7 @@ struct Model::Impl {
         prof_T = T;   // (DS4_PROF: the rows of the step being profiled - per GPU and per row in the request's line)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
+        const double wf1 = tl;
         if (par) {
             if (!forward_par(p0, T, err)) return false;
         } else if (!forward_serial(p0, T, err)) return false;
@@ -23467,8 +23485,28 @@ struct Model::Impl {
         pos += T;
         st.tokens += T;
         cache_tick(T);
+        const double wf3 = now_ms();
         if (seed_rows != 0 && !part_link() && !seed_drafter(p0, seed_rows < 0 ? T : seed_rows, 0, err)) return false;
+        if (wprof_on() && (spec_win || (T == 1 && logits_rows == 1))) {   // (decode steps and verify windows only)
+            const int b = spec_win ? 1 : 0;
+            const double wf4 = now_ms();
+            ++st.wp_n[b];
+            st.wp_rows[b] += T;
+            st.wp_ms[b][0] += wf1 - wf0;
+            st.wp_ms[b][1] += th - wf1;
+            st.wp_ms[b][2] += wf3 - th;
+            st.wp_ms[b][3] += wf4 - wf3;
+            if (b == 0) st.wp_ms[b][7] += wf4 - wf0;
+            st.wp_wait[b] += st.gpu_wait_ms - wwait0;
+            st.wp_cpu[b] += st.cpu_ms - wcpu0;
+            st.wp_cpu_exp[b] += st.cpu_experts - wce0;
+            st.wp_help_exp[b] += st.helper_experts - whe0;
+        }
         return true;
+    }
+    static bool wprof_on() {
+        static const bool on = std::getenv("DS4_WIN_PROF") != nullptr;
+        return on;
     }
 
     // one thread: the layers device after device, the hand-offs through pinned memory and events
@@ -25549,6 +25587,16 @@ struct Model::Impl {
 
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
         if (part_link()) return part_sample(temperature, top_p, top_k, min_p, seed, counter);
+        struct WpSample {   // (DS4_WIN_PROF: a decode step's sampling, its sync included)
+            Stats& s;
+            double t0 = now_ms();
+            ~WpSample() {
+                if (!wprof_on()) return;
+                const double d = now_ms() - t0;
+                s.wp_ms[0][4] += d;
+                s.wp_ms[0][7] += d;
+            }
+        } wp_sample{st};
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         maya::kernels::SamplerParams sp;

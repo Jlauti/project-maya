@@ -153,6 +153,17 @@ struct Stats {
     int64_t prof_tokens = 0;         // shared expert, experts' gate / up, the wait for the CPU lane, down + post)
     double prof_dev_ms[2][6] = {};   // (the same by CUDA0 / CUDA1 apart) and the profiled steps' rows in all
     int64_t prof_rows = 0;
+    // DS4_WIN_PROF (local, window campaign): decode steps of one token [0] and verify windows [1] apart - the calls,
+    // their rows, the host's ms by phase (0 before the layers, 1 the layers, 2 the head's wait, 3 the drafter's seeding
+    // in forward, 4 sampling and its sync, 5 the rollback, 6 the drafter's seeding after a verdict, 7 the whole call),
+    // the layers' routing waits and CPU lane ms, the CPU lane's and the helper's experts, and the GPU stages (DS4_PROF
+    // with DS4_PROF_T: [bucket][CUDA0 / CUDA1][stage], wp_gpu_n steps)
+    int64_t wp_n[2] = {}, wp_rows[2] = {};
+    double wp_ms[2][8] = {};
+    double wp_wait[2] = {}, wp_cpu[2] = {};
+    int64_t wp_cpu_exp[2] = {}, wp_help_exp[2] = {};
+    double wp_gpu[2][2][6] = {};
+    int64_t wp_gpu_n[2] = {};
     // lookahead (decode windows of one): the picks of layers guessed a layer before (the next layer's gate on this
     // layer's FFN input), of them in the guess's top k / in all its guesses / in the guess two layers before; the picks
     // read from the files, of them prefetched early; experts prefetched early

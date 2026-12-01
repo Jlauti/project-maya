@@ -2142,6 +2142,31 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                          (double) (s.helper_experts - s_dec.helper_experts) / fed, sd.layer_ms - s0.layer_ms,
                          sd.head_ms - s0.head_ms, sd.cpu_ms - s0.cpu_ms, sd.gpu_wait_ms - s0.gpu_wait_ms);
         }
+        if (std::getenv("DS4_WIN_PROF") != nullptr) {   // (local, window campaign: steps of one and windows apart)
+            for (int b = 0; b < 2; ++b) {
+                const double n = (double) (s.wp_n[b] - s_dec.wp_n[b]);
+                if (n <= 0) continue;
+                auto ms = [&](int i) { return (s.wp_ms[b][i] - s_dec.wp_ms[b][i]) / n; };
+                std::fprintf(stderr, "maya ds4 serve: DS4_WIN_PROF %s: %.0f calls, %.2f rows, %.2f ms a call - before the "
+                                     "layers %.2f, layers %.2f (routing waits %.2f, CPU lane %.2f), head wait %.2f, "
+                                     "seeding %.2f, sampling %.2f, rollback %.2f, seeding after %.2f; %.1f CPU-lane and "
+                                     "%.1f helper experts a call\n",
+                             b ? "windows" : "steps", n, (double) (s.wp_rows[b] - s_dec.wp_rows[b]) / n, ms(7), ms(0),
+                             ms(1), (s.wp_wait[b] - s_dec.wp_wait[b]) / n, (s.wp_cpu[b] - s_dec.wp_cpu[b]) / n, ms(2),
+                             ms(3), ms(4), ms(5), ms(6), (double) (s.wp_cpu_exp[b] - s_dec.wp_cpu_exp[b]) / n,
+                             (double) (s.wp_help_exp[b] - s_dec.wp_help_exp[b]) / n);
+                const double gn = (double) (s.wp_gpu_n[b] - s_dec.wp_gpu_n[b]);
+                for (int dv = 0; gn > 0 && dv < 2; ++dv) {
+                    double d[6], sd = 0;
+                    for (int i = 0; i < 6; ++i) sd += (d[i] = (s.wp_gpu[b][dv][i] - s_dec.wp_gpu[b][dv][i]) / gn);
+                    if (sd <= 0) continue;
+                    std::fprintf(stderr, "maya ds4 serve: DS4_WIN_PROF %s GPU%d: %.2f ms - between layers %.2f, attention "
+                                         "%.2f, routing + shared %.2f, experts gate/up %.2f, waiting for the CPU lane "
+                                         "%.2f, down + post %.2f; %.0f profiled\n",
+                                 b ? "windows" : "steps", dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], gn);
+                }
+            }
+        }
         m.save_profile();
     }
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>).  GEN lines carry rid=<id>, and every
