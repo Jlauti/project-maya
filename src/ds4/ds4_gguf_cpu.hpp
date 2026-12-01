@@ -37,6 +37,11 @@ constexpr int kIqActSwiglu = 0, kIqActSitu = 2;
 bool iq_cpu_fmt(int tg, int td, int n_embd, int n_ff, IqCpu& f, std::string& err);
 /// x (k values) as the activation type `act` (f.gu_act / f.d_act) into dst.
 void iq_cpu_quant(int act, const float* x, int k, void* dst);
+/// (local) The values a block of the activation type `act` holds (Q8_K: 256; 0: not one this build quantizes), and
+/// blocks [b0, b1) of a row x into the same blocks of its row dst - each block is quantized alone, so these are the
+/// bytes iq_cpu_quant gives those blocks of the whole row (cpu_experts_iq quantizes h a block at a time in its jobs).
+int iq_cpu_act_block(int act);
+void iq_cpu_quant_blocks(int act, const float* x, int b0, int b1, void* dst);
 /// ff[t][r] = clamped swiglu(gate_r . a[t], up_r . a[t]) for rows [r0, r1) (limit 0: no clamp), nt tokens.
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit);

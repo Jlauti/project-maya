@@ -1825,6 +1825,19 @@ void iq_cpu_quant(int act, const float* x, int k, void* dst) {
     kc::native_quant_act(n, x, dst);
 }
 
+int iq_cpu_act_block(int act) {   // (local)
+    if (act < 0 || act >= GGML_TYPE_COUNT || ggml_get_type_traits_cpu((ggml_type) act)->from_float == nullptr) return 0;
+    return (int) ggml_blck_size((ggml_type) act);
+}
+
+void iq_cpu_quant_blocks(int act, const float* x, int b0, int b1, void* dst) {   // (local; native_quant_act's call)
+    if (b1 <= b0) return;
+    const int64_t bs = ggml_blck_size((ggml_type) act);
+    const size_t ts = ggml_type_size((ggml_type) act);
+    ggml_get_type_traits_cpu((ggml_type) act)->from_float(x + (size_t) b0 * (size_t) bs, (uint8_t*) dst + (size_t) b0 * ts,
+                                                         (int64_t) (b1 - b0) * bs);
+}
+
 #ifdef MAYA_LING_SWIGLU   // (maya-ling only: a negative limit = the post-SiLU clamp; no other engine builds this)
 // native_gu_rows_split has no post-SiLU clamp (and the shared kernel file stays as every other engine has it), so the
 // gate rows and the up rows are taken as plain dot products - native_down_rows_split on a copy of the format whose
@@ -2087,6 +2100,8 @@ bool iq_cpu_fmt(int, int, int, int, IqCpu&, std::string& err) {
 }
 void iq_cpu_prepare_rows(int) {}
 void iq_cpu_quant(int, const float*, int, void*) {}
+int iq_cpu_act_block(int) { return 0; }
+void iq_cpu_quant_blocks(int, const float*, int, int, void*) {}
 void iq_cpu_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int,
                     float) {}
 void iq_cpu_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}

@@ -11976,6 +11976,7 @@ struct Model::Impl {
             const int t = en.tok[i];
             return aq + (size_t) (t < kWin ? t : kWin + en.slot0 + i) * E * 4;
         };
+        bool past = false;   // (a token past the window: its x in its slot's row, which h's quant takes over)
         {
             bool done[kWin] = {};
             for (const Ent& en : ents)
@@ -11983,8 +11984,32 @@ struct Model::Impl {
                     const int t = en.tok[i];
                     if (t < kWin && done[t]) continue;
                     if (t < kWin) done[t] = true;
+                    else past = true;
                     gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
                 }
+        }
+        // (local) h's activation blocks quantized in the gate / up batch: the job that finishes a block's rows last
+        // quantizes it (gg::iq_cpu_quant_blocks: each block alone - the bytes the whole row's quant after the batch
+        // gives), not every entry's h on the caller between the two batches (ERNIE-5.5 at 42 threads: ~18 us of a
+        // 5-expert call's ~350, ~55 of ~510 at 3 tokens).  Not with a token past the window (its x is in the row h's
+        // quant writes).  DS4_LANE_HQ=0: as before; DS4_LANE_HQ_CHECK=1: each call's bytes against the whole rows'
+        static const bool hq_on = [] {
+            const char* v = ds4_env("DS4_LANE_HQ");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        static const bool hq_check = hq_on && ds4_env("DS4_LANE_HQ_CHECK") != nullptr;
+        const int QB = gg::iq_cpu_act_block(fm.d_act);
+        const bool hq_fused = hq_on && !past && QB > 0 && FF % QB == 0;
+        const int NQ = hq_fused ? FF / QB : 0;
+        if (hq_fused) {
+            int slots = 0;
+            for (const Ent& en : ents) slots = std::max(slots, en.slot0 + en.n);
+            const size_t need = (size_t) slots * (size_t) NQ;
+            if (need > hq_cap) {
+                hq_cnt.reset(new std::atomic<int>[need]);
+                hq_cap = need;
+            }
+            for (size_t q = 0; q < need; ++q) hq_cnt[q].store(0, std::memory_order_relaxed);
         }
         std::function<void(int)> f[4];
         for (int X = 0; X < NH; ++X)
@@ -12001,12 +12026,41 @@ struct Model::Impl {
                 // block size of the type)
                 gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, X), ent_part(l, en, 1, X), ap, en.n, hp,
                                    r0 - X * FFh, r1 - X * FFh, lim);
+                if (hq_fused)   // (h rows [r0, r1) of each token done: the blocks they complete quantized here)
+                    for (int b = r0 / QB; b * QB < r1; ++b) {
+                        const int add = std::min(r1, (b + 1) * QB) - std::max(r0, b * QB);
+                        for (int i = 0; i < en.n; ++i) {
+                            const int s = en.slot0 + i;
+                            if (hq_cnt[(size_t) s * NQ + (size_t) b].fetch_add(add, std::memory_order_acq_rel) + add == QB)
+                                gg::iq_cpu_quant_blocks(fm.d_act, c_xhd.data() + (size_t) s * FF, b, b + 1,
+                                                        aq + (size_t) (kWin + s) * E * 4);
+                        }
+                    }
             };
         run_nodes(ne * GB, f);
-        for (const Ent& en : ents)
-            for (int i = 0; i < en.n; ++i)
-                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
-                                 aq + (size_t) (kWin + en.slot0 + i) * E * 4);
+        if (!hq_fused)
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i)
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
+                                     aq + (size_t) (kWin + en.slot0 + i) * E * 4);
+        else if (hq_check) {
+            std::vector<uint8_t> ref(fm.h_bytes);
+            long long bad = 0;
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i) {
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF, ref.data());
+                    bad += std::memcmp(ref.data(), aq + (size_t) (kWin + en.slot0 + i) * E * 4, fm.h_bytes) != 0;
+                }
+            static std::atomic<long long> calls{0}, rows{0}, diffs{0};
+            long long nr = 0;
+            for (const Ent& en : ents) nr += en.n;
+            rows += nr;
+            diffs += bad;
+            const long long nc = ++calls;
+            if (nc % 4096 == 0 || bad)
+                std::fprintf(stderr, "ds4: CPU lane h quant check (DS4_LANE_HQ_CHECK): %lld calls, %lld h rows, %lld "
+                                     "differed\n", nc, rows.load(), diffs.load());
+        }
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
                 const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
@@ -12131,6 +12185,8 @@ struct Model::Impl {
     double cpu_ph_ms[4] = {};
     long cpu_calls = 0, cpu_ents = 0, cpu_rows = 0;
     std::atomic<uint64_t> cpu_job_ns[4] = {}, cpu_job_n[4] = {};
+    std::unique_ptr<std::atomic<int>[]> hq_cnt;   // (local) cpu_experts_iq's rows done of each slot's h block
+    size_t hq_cap = 0;
 
     void cpu_experts_packed(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx = 0,
                      const int* ord = nullptr) {
