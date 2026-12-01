@@ -5606,6 +5606,11 @@ struct Model::Impl {
         return (size_t) chunk * ((size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4);
     }
 
+    // an ERNIE chunk's e_gate values: the slab's gate rows, or a whole chunk's second-router logits (1024 a token)
+    // where those are more (a chunk past 16K)
+    size_t ernie_gate_rows(size_t A) const {
+        return std::max(A * std::max((size_t) g.o_groups * g.o_lora, (size_t) g.m_heads * g.m_v), (size_t) chunk * 1024);
+    }
     // the chunk path's device buffers, laid out from base (nullptr: only their bytes counted): `part` 1 those of a fixed
     // size (the attention's and the indexer's slabs, the weights' FP16 reconstructions, Engram's slabs), 2 those of C rows
     // (a lending device's borrowed room: a short prompt borrows little), 3 both
@@ -5628,7 +5633,7 @@ struct Model::Impl {
             if (g.ernie) {
                 const size_t MH = (size_t) g.m_heads, MR = (size_t) (g.m_kv_lora + g.m_rope);
                 put(c.e_qa, A * MH * MR), put(c.e_ov, A * MH * g.m_v);
-                put(c.e_gate, A * std::max((size_t) g.o_groups * g.o_lora, MH * g.m_v));
+                put(c.e_gate, ernie_gate_rows(A));
                 put(c.e_ixq, A * g.ix_heads * g.ix_hd), put(c.e_ixw, A * 64), put(c.e_sel, A * kErnieSel);
                 put(c.e_nsel, A), put(c.e_ixn, A);
             }
@@ -19231,7 +19236,7 @@ struct Model::Impl {
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.e_sh, D, 0.0f, err)) return false;
         gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);
-        if ((size_t) T * 1024 > (size_t) c.A * std::max((size_t) g.o_groups * g.o_lora, (size_t) g.m_heads * g.m_v)) {
+        if ((size_t) T * 1024 > ernie_gate_rows((size_t) c.A)) {
             err = "ERNIE-5.5: the second router's logits do not fit the slab's gate rows";
             return false;
         }
