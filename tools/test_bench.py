@@ -91,6 +91,19 @@ class BenchRequests(unittest.TestCase):
         self.assertEqual(maya.bench_chat("deepseek", Path("/none"))("hi"),
                          "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>")
 
+    def test_ernie_uses_its_own_template(self):
+        try:
+            import jinja2  # noqa: F401
+        except ImportError:
+            self.skipTest("jinja2 not installed")
+        src = Path(__file__).resolve().parent / "ds4" / "ernie55_chat_template.jinja"
+        with tempfile.TemporaryDirectory() as d:   # (a pack's tokenizer folder: ERNIE's template in it)
+            (Path(d) / "chat_template.jinja").write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            s = maya.bench_chat("deepseek", Path(d))("hi")
+        self.assertIn("<|ernie:im_start|>user\nhi<|ernie:im_end|>", s)
+        self.assertTrue(s.endswith("<|ernie:im_start|>assistant\n<ernie:think></ernie:think>"), s[-80:])
+        self.assertNotIn("<｜User｜>", s)
+
     def test_minimax_uses_its_own_template(self):
         try:
             import jinja2  # noqa: F401

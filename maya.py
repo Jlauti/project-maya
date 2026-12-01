@@ -7362,6 +7362,12 @@ def bench_chat(family: str, tokenizer_dir: Path):
     (#416), MiniMax's, Hy4's and Inkling 2's through their chat templates as the server renders them (#549: MiniMax
     got GLM's markers)."""
     if family == "deepseek":
+        # (ERNIE-5.5-Flash is family "deepseek" too - maya-ds4, --pack - with its own template in the pack: thinking off)
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        if path.is_file() and "<|ernie:im_start|>" in path.read_text(encoding="utf-8", errors="replace"):
+            from serve.frontend import ChatTemplate
+            tpl = ChatTemplate(path)
+            return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
         return "<｜begin▁of▁sentence｜><｜User｜>{}<｜Assistant｜></think>".format
     if family == "minimax":
         from serve.frontend import ChatTemplate
