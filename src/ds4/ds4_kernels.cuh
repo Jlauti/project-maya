@@ -669,6 +669,9 @@ void sel_window_range(int* sel, int stride, int p0, int T, int win, int topk, in
 void ernie_sel_pack(const int* sel, int stride, int p0, int r0, int n, int win, int topk, int blk, int mi, float* out,
                     cudaStream_t s);
 void ernie_sel_unpack(const float* x, int p0, int r0, int n, int win, int topk, int* sel, int stride, cudaStream_t s);
+/// (DS4_ERNIE_IX_CHECK) the rows' shared picks (x, as pack's) that differ from this member's own (sel) counted into *diff
+void ernie_sel_diff(const float* x, int p0, int r0, int n, int win, int topk, const int* sel, int stride, unsigned* diff,
+                    cudaStream_t s);
 void ernie_split_picks(const int* idx, const float* w, int in_stride, int k, int T, int* oidx, float* ow, int out_stride,
                        cudaStream_t s);
 void ernie_dup_rows(const float* x, int n, int T, float* out, cudaStream_t s);

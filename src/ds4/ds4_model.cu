@@ -777,6 +777,7 @@ struct Dev {
           *e_ones = nullptr, *freqs_mla = nullptr, *e_cpu = nullptr, *e_ixq = nullptr, *e_ixk = nullptr,
           *e_ixw = nullptr;
     int *e_ridx = nullptr, *e_sel = nullptr, *e_nsel = nullptr, *e_ixn = nullptr;   // (e_sel: kErnieSel a row)
+    unsigned* e_ixd = nullptr;   // (local, DS4_ERNIE_IX_CHECK: the shared indexer picks that differ, counted)
     // (local, ERNIE TP: the head's stream mix and multimax on each device of the head's group; a member's picks on the
     //  host - member 0 uses the Impl's h_idx / h_w)
     float *e_hfn = nullptr, *e_hsc = nullptr, *e_hba = nullptr, *e_mmr = nullptr, *e_mmt = nullptr;
@@ -4818,7 +4819,7 @@ struct Model::Impl {
                      dalloc(d, d.freqs_mla, 64, err) && dalloc(d, d.e_cpu, W * E, err) &&
                      dalloc(d, d.e_ixq, W * g.ix_heads * g.ix_hd, err) && dalloc(d, d.e_ixk, W * g.ix_hd, err) &&
                      dalloc(d, d.e_ixw, W * 64, err) && dalloc(d, d.e_sel, W * kErnieSel, err) &&
-                     dalloc(d, d.e_nsel, W, err) && dalloc(d, d.e_ixn, W, err);
+                     dalloc(d, d.e_nsel, W, err) && dalloc(d, d.e_ixn, W, err) && dalloc(d, d.e_ixd, 1, err);
                 if (!ok) return false;
                 const std::vector<float> ones((size_t) g.hd, 1.0f);
                 CK(cudaMemcpy(d.e_ones, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice));
@@ -19803,17 +19804,33 @@ struct Model::Impl {
     }
     // (local, ERNIE TP) a slab's na rows' picks (ernie_ix_split) to both members: each row's as floats from the member that
     // scored it and 0 from the other, summed over the group in pieces the all-reduce's stride and c.scores hold
-    void ernie_ix_share(Layer& L0, int mi, Dev& d, Chunk& c, int64_t pa, int na, cudaStream_t s) {
+    // (chk: DS4_ERNIE_IX_CHECK - every row's picks this member's own too, the shared ones that differ counted on its
+    //  device, d.e_ixd; returns the picks compared)
+    int64_t ernie_ix_share(Layer& L0, int mi, Dev& d, Chunk& c, int64_t pa, int na, cudaStream_t s, bool chk) {
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
         const int K = g.ix_topk;
         const size_t cap = std::min(ab.stride, (size_t) c.AI * ((size_t) o.max_context + 64));
         const int per = std::max(1, (int) std::min<size_t>((size_t) na, cap / (size_t) K));
+        int64_t cmp = 0;
         for (int r0 = 0; r0 < na; r0 += per) {
             const int n = std::min(per, na - r0);
             ernie_sel_pack(c.e_sel + (size_t) r0 * kErnieSel, kErnieSel, (int) pa, r0, n, g.win, K, c.AI, mi, c.scores, s);
             chunk_allreduce_on(d, c, ab, mi, c.scores, n * K, s, c.ar_aux);
+            if (chk) {
+                ernie_sel_diff(c.scores, (int) pa, r0, n, g.win, K, c.e_sel + (size_t) r0 * kErnieSel, kErnieSel,
+                               d.e_ixd, s);
+                for (int t = r0; t < r0 + n; ++t) cmp += std::min<int64_t>(K, std::max<int64_t>(0, pa + t + 1 - g.win));
+            }
             ernie_sel_unpack(c.scores, (int) pa, r0, n, g.win, K, c.e_sel + (size_t) r0 * kErnieSel, kErnieSel, s);
         }
+        return cmp;
+    }
+    static bool ernie_ix_check() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_ERNIE_IX_CHECK");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return on;
     }
     bool chunk_mla(Layer& L0, int mi, Dev& d, Chunk& c, int64_t p0, int T, std::string& err) {
         Layer& l = member(L0, mi);
@@ -19833,6 +19850,7 @@ struct Model::Impl {
         ix_key(c.e_ixk, l.ix_kn_w, l.ix_kn_b, T, R, (int) p0, d.freqs_mla, l.m_ik, s);
         const float scale = 1.0f / std::sqrt((float) QK);
         const long long ss = (long long) o.max_context + 64;
+        int64_t ix_cmp = 0;   // (local, DS4_ERNIE_IX_CHECK: the picks compared)
         for (int a0 = 0; a0 < T; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
             const int64_t pa = p0 + a0;
@@ -19860,10 +19878,10 @@ struct Model::Impl {
                     return false;
                 scale_rows(c.e_ixw, (size_t) na * 64, 1.0f / std::sqrt((float) IHD * IH), s);
                 ix_query(c.e_ixq, na, IH, R, (int) pa, d.freqs_mla, s);
-                const bool ixs = ernie_ix_split(L0, d);   // (local)
+                const bool ixs = ernie_ix_split(L0, d), ixc = ixs && ernie_ix_check();   // (local)
                 int bi = 0;
                 for (int b0 = 0; b0 < na; b0 += c.AI, ++bi) {   // (the scores' rows: c.AI at a time)
-                    if (ixs && bi % 2 != mi) continue;   // (local, ernie_ix_split: block bi on member bi % 2)
+                    if (ixs && !ixc && bi % 2 != mi) continue;   // (local, ernie_ix_split: block bi on member bi % 2)
                     const int nb = std::min(c.AI, na - b0);
                     const int64_t pb = pa + b0;
                     std::vector<int> nh((size_t) nb);
@@ -19880,7 +19898,7 @@ struct Model::Impl {
                     topk(c.scores, ss, nb, lim, nullptr, 0, 1, c.e_sel + (size_t) b0 * kErnieSel, kErnieSel, s);
                     CK(cudaStreamSynchronize(s));   // (nh: this host vector)
                 }
-                if (ixs) ernie_ix_share(L0, mi, d, c, pa, na, s);
+                if (ixs) ix_cmp += ernie_ix_share(L0, mi, d, c, pa, na, s, ixc);
                 sel_window_range(c.e_sel, kErnieSel, (int) pa, na, g.win, g.ix_topk, c.e_nsel, s);
                 if (!mla_attn(c.e_qa, l.m_cache, na, MH, KL, R, (int) pa, c.e_sel, kErnieSel, c.e_nsel, g.ix_topk + g.win,
                               l.sink, scale, c.o, s)) {
@@ -19893,6 +19911,14 @@ struct Model::Impl {
             sigmoid_mul(c.e_ov, c.e_gate, (size_t) na * MH * V, s);
             x3::rows_f16(c.e_ov, MH * V, nullptr, na, MH * V, c.o16, s);
             if (!gemm(d, c, l.wo_b, c.o16, MH * V, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+        }
+        if (ix_cmp > 0) {   // (local, DS4_ERNIE_IX_CHECK)
+            unsigned v = 0;
+            CK(cudaMemcpyAsync(&v, d.e_ixd, 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaMemsetAsync(d.e_ixd, 0, 4, s));
+            CK(cudaStreamSynchronize(s));
+            std::fprintf(stderr, "maya ds4 ERNIE ix check: layer %d member %d rows %lld..%lld: %u of %lld shared picks differ\n",
+                         l.il, mi, (long long) p0, (long long) (p0 + T), v, (long long) ix_cmp);
         }
         return true;
     }

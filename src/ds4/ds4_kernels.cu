@@ -6186,6 +6186,22 @@ void ernie_sel_pack(const int* sel, int stride, int p0, int r0, int n, int win, 
 void ernie_sel_unpack(const float* x, int p0, int r0, int n, int win, int topk, int* sel, int stride, cudaStream_t s) {
     if (n > 0) pdl_launch(ernie_sel_unpack_kernel, n, 256, 0, s, x, p0, r0, win, topk, sel, stride);
 }
+// (local, DS4_ERNIE_IX_CHECK) the shared picks (x: the group's sum) against this member's own of the same rows (sel):
+// the differing ones counted into *diff
+__global__ void ernie_sel_diff_kernel(const float* __restrict__ x, int p0, int r0, int win, int topk,
+                                      const int* __restrict__ sel, int stride, unsigned* __restrict__ diff) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.x, p = p0 + r0 + t;
+    const int k = min(topk, max(0, p + 1 - win));
+    unsigned n = 0;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) n += (int) x[(size_t) t * topk + i] != sel[(size_t) t * stride + i];
+    if (n) atomicAdd(diff, n);
+}
+void ernie_sel_diff(const float* x, int p0, int r0, int n, int win, int topk, const int* sel, int stride, unsigned* diff,
+                    cudaStream_t s) {
+    if (n > 0) pdl_launch(ernie_sel_diff_kernel, n, 256, 0, s, x, p0, r0, win, topk, sel, stride, diff);
+}
 void ernie_split_picks(const int* idx, const float* w, int in_stride, int k, int T, int* oidx, float* ow, int out_stride,
                        cudaStream_t s) {
     if (T > 0) pdl_launch(ernie_split_picks_kernel, cdiv(T * k, 256), 256, 0, s, idx, w, in_stride, k, T, oidx, ow, out_stride);
