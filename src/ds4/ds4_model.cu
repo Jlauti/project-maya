@@ -4383,7 +4383,8 @@ struct Model::Impl {
             }
             l.ratio = g.ratios[(size_t) il];
             if (l.mtp) {   // window attention only: no compressor, indexer or Engram
-                if (l.ratio != 0 || l.n_exp <= 0 || l.k_exp <= 0 || l.k_exp > kPicks) {
+                // (local: an ERNIE block routes as its trunk - ernie_moe, kErniePicks a row)
+                if (l.ratio != 0 || l.n_exp <= 0 || l.k_exp <= 0 || l.k_exp > (g.ernie ? kErniePicks : kPicks)) {
                     err = l.name + ": a DSpark block of compress ratio " + std::to_string(l.ratio) + ", " +
                           std::to_string(l.n_exp) + " experts / " + std::to_string(l.k_exp) + " is not covered";
                     return false;
