@@ -7477,21 +7477,24 @@ struct Model::Impl {
         c.pc_ms = c.pc_wait_ms = 0.0;
     }
     // after the layer's streamed and VRAM experts: the CPU share's outputs into the sums (in pieces of c.C rows)
-    bool pcpu_finish(Dev& d, Chunk& c, const Layer& l, int T, std::string& err) {
+    // (local, ERNIE-5.5: TR rows of KP picks, W wide, as tpc_plan's; 0: T, l.k_exp, g.dim)
+    bool pcpu_finish(Dev& d, Chunk& c, const Layer& l, int T, std::string& err, int TR = 0, int KP = 0, int W = 0) {
         if (!c.pc_th.joinable()) return true;
         const double tw = now_ms();
         c.pc_th.join();
         c.pc_wait_ms += now_ms() - tw;
-        const int D = g.dim;
+        const int D = W > 0 ? W : g.dim;
+        if (TR <= 0) TR = T;
+        if (KP <= 0) KP = l.k_exp;
         cudaStream_t s = d.st;
         for (int a = c.pc_r0; a < c.pc_r1; a += c.C) {
             const int n = std::min(c.C, c.pc_r1 - a);
             CK(cudaMemcpyAsync(c.y, c.pc_y + (size_t) (a - c.pc_r0) * D, (size_t) n * D * 4, cudaMemcpyHostToDevice,
                                s));
             if (c.acc64 != nullptr && chunk_par())
-                moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + n, D, s);
+                moe_combine_x(c.acc64, c.y, c.pos, c.rw, TR, KP, a, a + n, D, s);
             else
-                moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + n, D, s);
+                moe_combine(c.acc, c.y, c.pos, c.rw, TR, KP, a, a + n, D, s);
         }
         CK(cudaEventRecord(c.pc_ev, s));
         c.pc_ev_set = true;
@@ -7510,15 +7513,19 @@ struct Model::Impl {
     // tp_check does) and adds them once before the all-reduce (pcpu_finish), as the helper's experts are added; the
     // other members only skip them. Only where the stream waits for the routing (DS4_SKIP_UNPICKED's chunks, not the
     // shallow ring's early batches). b2: the new bounds (empty: no share).
+    // (local, ERNIE-5.5: TR rows of KP picks each, W wide - chunk_moe's 2T latent rows of k_exp / 2 picks, edim wide;
+    //  0: T, l.k_exp, g.dim as before)
     bool tpc_plan(Dev& d, Chunk& c, Layer& L0, Layer& l, int mi, int T, const Streamer& S, int k,
-                  const std::vector<int>& b, std::vector<int>& b2, std::string& err) {
+                  const std::vector<int>& b, std::vector<int>& b2, std::string& err, int TR = 0, int KP = 0, int W = 0) {
         const PcpuCfg& cf = pcpu_cfg();
         c.pc_v0 = INT_MAX;
         b2.clear();
         if (!cf.on || T > cf.max_t || L0.nm < 2 || L0.mtp || L0.packed_host || l.packed_host || L0.host_list.empty() ||
             !S.skips(k) || S.spec(k))
             return true;
-        const int pv = L0.pv_n, nh = (int) L0.host_list.size(), n_vs = pv + nh, D = g.dim;
+        if (TR <= 0) TR = T;
+        if (KP <= 0) KP = l.k_exp;
+        const int pv = L0.pv_n, nh = (int) L0.host_list.size(), n_vs = pv + nh, D = W > 0 ? W : g.dim;
         if (n_vs + nh + 1 > 2048) return true;   // (c.bounds / bounds_pin hold 2048)
         const int* vs = l.vs_pin;
         std::vector<std::pair<int, int>> cand;   // (rows, expert)
@@ -7558,10 +7565,10 @@ struct Model::Impl {
         c.tpc_choices += j;
         cudaStream_t s = d.st;
         CK(cudaMemcpyAsync(l.vs_dev, c.tpc_vs, (size_t) L0.n_exp * 4, cudaMemcpyHostToDevice, s));
-        moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs2, c.bounds, c.row_tok, c.pos, s);
+        moe_sort(c.ridx, TR, KP, l.vs_dev, n_vs2, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs2 + 1) * 4, cudaMemcpyDeviceToHost, s));
         const bool lead_m = mi == 0;
-        const size_t xn = (size_t) T * D, tn = (size_t) T * l.k_exp;
+        const size_t xn = (size_t) TR * D, tn = (size_t) TR * KP;
         if (lead_m) {
             if (c.pc_ev == nullptr) CK(cudaEventCreateWithFlags(&c.pc_ev, cudaEventDisableTiming));
             if (!pcpu_grow(c.pc_x, c.pc_x_n, xn * 4, err) || !pcpu_grow(c.pc_tok, c.pc_tok_n, tn * 4, err))
@@ -19916,10 +19923,23 @@ struct Model::Impl {
             if (!flow_layer(d, c, L0, mi, wp.k, T2, b, err)) return false;
         } else {
             const int di = l.dev, P = Chunk::kParts;
+            // (local, DS4_PREFILL_CPU on an ERNIE TP group: tpc_plan's share - the fewest-row CPU-lane experts in tail
+            //  slots, the lead's CPU lane computing them whole from its RAM copy on the 2T latent rows, added into
+            //  c.acc once by the lead before the pair sum and the group's all-reduce; the stream skips their slots)
+            std::vector<int> b2;
+            if (L0.nm > 1 && !tpc_plan(d, c, L0, l, mi, T, S, wp.k, b, b2, err, T2, KK, E)) return false;
+            struct TpcJoin {   // (an error return with the lane's thread still running: joined, not left to terminate)
+                Chunk& c;
+                ~TpcJoin() {
+                    if (c.pc_th.joinable()) c.pc_th.join();
+                }
+            } tpc_join{c};
+            const bool tpc = !b2.empty();
+            const std::vector<int>& bb = tpc ? b2 : b;
             if (S.skips(wp.k)) {
                 S.routed_layer = L0.il;
                 S.routed_chunk = wp.k;
-                S.routed_bounds = b;
+                S.routed_bounds = bb;
                 if (!copy_ahead(d, c, S, di, err)) return false;
             }
             int nb = 0;
@@ -19931,16 +19951,20 @@ struct Model::Impl {
                 CK(cudaStreamWaitEvent(s, c.filled[half], 0));
                 const int v0 = L0.pv_n + bt.j0;
                 if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
-                             b.data(), v0, v0 + bt.n, T2, err))
+                             bb.data(), v0, v0 + bt.n, T2, err))
                     return false;
                 CK(cudaEventRecord(c.freed[half], s));
                 ++S.kp;
                 if (!copy_ahead(d, c, S, di, err)) return false;
                 const int v_to = (int) ((int64_t) L0.pv_n * (bi + 1) / nb);
-                if (!run_vram(d, c, L0, l, l, b.data(), v_done, v_to, T2, err)) return false;
+                if (!run_vram(d, c, L0, l, l, bb.data(), v_done, v_to, T2, err)) return false;
                 v_done = v_to;
             }
-            if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T2, err)) return false;
+            if (!run_vram(d, c, L0, l, l, bb.data(), v_done, L0.pv_n, T2, err)) return false;
+            if (tpc) {
+                if (!pcpu_finish(d, c, l, T, err, T2, KK, E)) return false;   // (the lead's: once)
+                CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (as planned)
+            }
         }
         // the two rows of each token summed, latent_norm, fc2, + the shared expert
         ernie_pair_sum(c.acc, E, T, c.sg, s);
