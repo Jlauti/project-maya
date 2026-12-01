@@ -160,6 +160,98 @@ __global__ void __launch_bounds__(kThreads) f8_mv_kernel(const BfJobs J) {
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+// (local, window campaign) f8_mv_kernel for 2+ columns: a warp R rows - each column's activations loaded once for
+// the R (the one-row kernel read them again for every row: at a window's 6-8 columns that, not the weights, was its
+// time - 2.1x a decode step's for the same weights), U steps' weights ahead.  Each row's arithmetic is f8_mv_kernel's,
+// in its order (a step's 16 products into a, then acc = fma(a, scale, acc); the warp's sum), so the same bits
+template <int NC, int R, int U>
+__global__ void __launch_bounds__(kThreads) f8_mv_rows_kernel(const BfJobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const BfJob& b = J.j[blockIdx.y];
+    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= b.n) return;
+    const uint8_t* w[R];
+    const float* srow[R];
+    bool live[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        live[r] = row0 + r < b.n;
+        const int row = live[r] ? row0 + r : row0;
+        w[r] = (const uint8_t*) b.w + (size_t) row * b.ld;
+        srow[r] = b.sc + (size_t) (row >> 7) * b.sk;
+    }
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    for (int i0 = lane * 16; i0 < b.k; i0 += 512 * U) {
+        uint4 qa[U][R];
+        float sba[U][R];
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+            if (i0 + 512 * u < b.k)
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    qa[u][r] = *(const uint4*) (w[r] + i0 + 512 * u);
+                    sba[u][r] = __ldg(srow[r] + ((i0 + 512 * u) >> 7));
+                }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int i = i0 + 512 * u;
+            if (i >= b.k) break;
+            float wf[R][16];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t wq[4] = {qa[u][r].x, qa[u][r].y, qa[u][r].z, qa[u][r].w};
+#pragma unroll
+                for (int j = 0; j < 16; ++j) wf[r][j] = e4m3_value((wq[j >> 2] >> (8 * (j & 3))) & 0xffu);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < b.ncol) {
+                    const float4* xp = (const float4*) (b.x + c * b.xcs + i);
+                    float4 x4[4];
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) x4[v] = __ldg(xp + v);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        float a = 0.0f;
+#pragma unroll
+                        for (int v = 0; v < 4; ++v) {
+                            a = fmaf(wf[r][4 * v], x4[v].x, a);
+                            a = fmaf(wf[r][4 * v + 1], x4[v].y, a);
+                            a = fmaf(wf[r][4 * v + 2], x4[v].z, a);
+                            a = fmaf(wf[r][4 * v + 3], x4[v].w, a);
+                        }
+                        acc[r][c] = fmaf(a, sba[u][r], acc[r][c]);
+                    }
+                }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol && live[r]) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0)
+                    b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+            }
+}
+// DS4_F8_ROWS (local, window campaign): a warp's rows for 2+ columns - 0 or 1 the one-row kernel; unset 4 (5..8
+// columns: 4 rows, 2 steps ahead; 2..4 and 9..16 columns: 2 rows, 4 ahead), unless the job's rows would fill fewer than
+// kF8RowsMinCtas blocks
+int f8_rows() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_F8_ROWS");
+        return e != nullptr ? std::atoi(e) : 4;
+    }();
+    return v;
+}
+constexpr int kF8RowsMinCtas = 192;
+
 __global__ void f8_rows_kernel(const uint8_t* __restrict__ w, size_t ld, const float* __restrict__ sc, int sk, int k,
                                int n, uint16_t* __restrict__ dst, bool bf16) {
     pdl_wait();
@@ -1830,7 +1922,17 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         } else if (vec) pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
         else pdl_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     } else if (f == 3) {
-        pdl_launch(f8_mv_kernel<NC>, grid, kThreads, 0, s, J);
+        const int fr = NC >= 2 ? f8_rows() : 1;
+        const int R = fr >= 4 && NC == 8 ? 4 : fr >= 2 ? 2 : 1;   // (16 columns: 2 rows - 4 would spill)
+        const unsigned ctas = (unsigned) ((max_n + kWarps * R - 1) / (kWarps * R));
+        if (R > 1 && (int) ctas * nj >= kF8RowsMinCtas) {
+            if constexpr (NC == 8) {
+                if (R == 4) pdl_launch(f8_mv_rows_kernel<NC, 4, 2>, dim3(ctas, (unsigned) nj), kThreads, 0, s, J);
+                else pdl_launch(f8_mv_rows_kernel<NC, 2, 4>, dim3(ctas, (unsigned) nj), kThreads, 0, s, J);
+            } else if constexpr (NC >= 2) {
+                pdl_launch(f8_mv_rows_kernel<NC, 2, 4>, dim3(ctas, (unsigned) nj), kThreads, 0, s, J);
+            }
+        } else pdl_launch(f8_mv_kernel<NC>, grid, kThreads, 0, s, J);
     } else {
         if (vec) pdl_launch(bf16_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
         else pdl_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
