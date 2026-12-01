@@ -24093,8 +24093,10 @@ struct Model::Impl {
             st.cpu_ms += now_ms() - tc;
             if (rx_go) {   // (the helper's sum, already weighted, into token 0's row)
                 const double tw = now_ms();
-                for (int sp = 0; rx_done.load(std::memory_order_acquire) != rx_tick; ++sp)
-                    if (sp > 2000) rx_done.wait(rx_done.load(std::memory_order_acquire), std::memory_order_acquire);
+                // (wait() on the value the loop compared: a second load lost the wakeup when the helper's store
+                //  landed between the two - wait(rx_tick) then blocked for good and the decode hung)
+                for (int sp = 0, v; (v = rx_done.load(std::memory_order_acquire)) != rx_tick; ++sp)
+                    if (sp > 2000) rx_done.wait(v, std::memory_order_acquire);
                     else cpu_relax();
                 const char* msg = rx_job.msg;
                 if (rx_job.ok) {
