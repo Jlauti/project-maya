@@ -4879,7 +4879,7 @@ struct Model::Impl {
                 return false;
             G.arb = G.ar;   // (a chunk's: two slots of chunk rows)
             G.arb.slots = 2;
-            G.arb.stride = (size_t) chunk * g.dim;
+            G.arb.stride = (size_t) (g.ernie ? std::min(chunk, ernie_ar_rows()) : chunk) * g.dim;   // (local: ernie_ar's pieces)
             G.arb.data = G.arb.sums = nullptr;   // (G.ar's: the decode's - a chunk's are its own, or none)
             if (chunk > 0 && G.arb.nm > 1 && !gmap(G, G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32, err)) return false;
             if (chunk > 0 && G.arb.nm > 2 && !gmap(G, G.arb.bflags, (size_t) 2 * G.arb.nm * G.arb.slots * kArBlocks * 8, err))
@@ -5689,6 +5689,19 @@ struct Model::Impl {
     // the chunk path's device buffers, laid out from base (nullptr: only their bytes counted): `part` 1 those of a fixed
     // size (the attention's and the indexer's slabs, the weights' FP16 reconstructions, Engram's slabs), 2 those of C rows
     // (a lending device's borrowed room: a short prompt borrows little), 3 both
+    // (local, ERNIE TP) a chunk's rows x width summed over L0's group in pieces of the rows the prompt all-reduce's
+    // stride holds (DS4_ERNIE_AR_ROWS: its rows, 4096 by default - the peer transport's buffers no longer grow with
+    // the chunk)
+    int ernie_ar_rows() const {
+        static const int r = [] { const char* e = std::getenv("DS4_ERNIE_AR_ROWS"); return e ? std::max(64, std::atoi(e)) : 4096; }();
+        return r;
+    }
+    void ernie_ar(Dev& d, Chunk& c, int mi, float* buf, int rows, int width, cudaStream_t s) {
+        const ArGroup& ab = groups[(size_t) d.grp].arb;
+        const int per = std::max(1, (int) std::min<size_t>((size_t) rows, ab.stride / (size_t) width));
+        for (int r0 = 0; r0 < rows; r0 += per)
+            chunk_allreduce_on(d, c, ab, mi, buf + (size_t) r0 * width, std::min(per, rows - r0) * width, s, c.ar_aux);
+    }
     size_t lay_chunk(Chunk& c, int C, uint8_t* base, int part = 3) const {
         size_t off = 0;
         auto put = [&](auto*& p, size_t n) {
@@ -6750,8 +6763,11 @@ struct Model::Impl {
     // or an even split's members (DS4_FLOW_TP without the knob), whose down part keeps its 2D copy (flow_copy)
     size_t flow_down_bytes(int di) const {
         const bool flow_tp = std::getenv("DS4_FLOW_TP") != nullptr && std::atoi(std::getenv("DS4_FLOW_TP")) != 0;
+        // (local, DS4_FLOW_DOWN_GATHER=1: an even split's members too - the down whole into the scratch and the member's
+        //  columns gathered on the GPU, not a 2D copy of 2048 rows of a few hundred bytes each)
+        static const bool gather = [] { const char* e = std::getenv("DS4_FLOW_DOWN_GATHER"); return e != nullptr && std::atoi(e) != 0; }();
         size_t b = 0;
-        if (tp_uneven && flow_tp && file_experts)
+        if ((tp_uneven && flow_tp && file_experts) || gather)
             for (const Layer& l : L)
                 if (!l.mtp && l.nm > 1 && l.lay.fmt == gg::kFmtMXFP4)
                     for (int m = 0; m < l.nm; ++m)
@@ -19476,7 +19492,7 @@ struct Model::Impl {
         }
         // the two rows of each token summed, latent_norm, fc2, + the shared expert
         ernie_pair_sum(c.acc, E, T, c.sg, s);
-        if (L0.nm > 1) chunk_allreduce_on(d, c, groups[(size_t) L0.grp].arb, mi, c.sg, T * E, s, c.ar_aux);   // (local)
+        if (L0.nm > 1) ernie_ar(d, c, mi, c.sg, T, E, s);   // (local)
         Finish fl;
         fl.w = l.lat_norm;
         fl.eps = g.eps;
@@ -19506,7 +19522,7 @@ struct Model::Impl {
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
         const bool snap = wp.snap_n > 0;
         if (!(l.mla ? chunk_mla(L0, mi, d, c, p0, T, err) : chunk_hca(L0, mi, d, c, p0, T, wp, snap, err))) return false;
-        if (L0.nm > 1) chunk_allreduce(d, c, groups[(size_t) L0.grp].arb, mi, T * D, s);
+        if (L0.nm > 1) ernie_ar(d, c, mi, c.acc, T, D, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         prof_mark(d, 1);
         kick(s);
