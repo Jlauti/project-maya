@@ -634,7 +634,8 @@ struct Geo {
             m_heads = (int) p.num("mla_num_heads", 0), m_q_lora = (int) p.num("mla_q_lora_rank", 0);
             m_kv_lora = (int) p.num("mla_kv_lora_rank", 0), m_nope = (int) p.num("mla_qk_nope_head_dim", 0);
             m_rope = (int) p.num("mla_qk_rope_head_dim", 0), m_v = (int) p.num("mla_v_head_dim", 0);
-            n_mtp = 0;   // (a GGUF set has no draft blocks)
+            // (local: n_mtp as above - a pack that merges Baidu's DSpark drafter, tools/ds4/ernie_dspark_merge.py, names
+            //  mtp.0.attn.wq_a.weight and three more compress ratios, 0 each; the GGUF set alone has none)
             // the MLA layers' entry in compress_ratios (-2) is no compressed source: the V4.1 code sees a window layer
             for (int il : mla_layers)
                 if (il >= 0 && il < (int) ratios.size()) ratios[(size_t) il] = 0;
@@ -779,6 +780,7 @@ struct Dev {
     // (local, ERNIE TP: the head's stream mix and multimax on each device of the head's group; a member's picks on the
     //  host - member 0 uses the Impl's h_idx / h_w)
     float *e_hfn = nullptr, *e_hsc = nullptr, *e_hba = nullptr, *e_mmr = nullptr, *e_mmt = nullptr;
+    float *e_dhfn = nullptr, *e_dhsc = nullptr, *e_dhba = nullptr;   // (local: the ERNIE drafter's mhc_contract)
     int* e_hidx = nullptr;
     float* e_hw = nullptr;
 };
@@ -7543,6 +7545,11 @@ struct Model::Impl {
             if (!mat(d, "mtp.0.main_proj", d.d_proj, err, acct) ||
                 !f32(d, "mtp.0.main_norm.weight", d.d_proj_norm, err, acct, (size_t) g.dim))
                 return false;
+            const std::string Z = "mtp." + std::to_string(g.n_mtp - 1) + ".";   // (local: ERNIE's collapse, the last block's)
+            if (g.ernie && (!f32(d, Z + "hc_head_fn", d.e_dhfn, err, acct, (size_t) g.hc * g.hc * g.dim) ||
+                            !f32(d, Z + "hc_head_scale", d.e_dhsc, err, acct, 1) ||
+                            !f32(d, Z + "hc_head_base", d.e_dhba, err, acct, (size_t) g.hc)))
+                return false;
         }
         return true;
     }
@@ -11857,6 +11864,11 @@ struct Model::Impl {
                     float* h = band_q ? yg[i] : c_xhd.data() + (size_t) (en.slot0 + i) * FF + r0;
                     for (int r = r0; r < r1; ++r) {
                         float gv = yg[i][r - r0], uv = yu[i][r - r0];
+                        if (g.ernie) {   // (local: ERNIE-5.5's SiTU-GLU - its DSpark drafter's MXFP4 experts; ds4_iq_cpu's)
+                            const float a = g.situ_b, b = g.situ_l;
+                            h[r - r0] = a * std::tanh(gv / a) / (1.f + std::exp(-gv)) * (b * std::tanh(uv / b));
+                            continue;
+                        }
                         if (lim > 0.0f) {
                             gv = std::min(gv, lim);
                             uv = std::min(std::max(uv, -lim), lim);
@@ -18133,7 +18145,12 @@ struct Model::Impl {
         pp_mark(6);
         Dev& dl = devs[(size_t) cur];   // the last block's device: the drafts' rows
         cudaSetDevice(dl.id);
-        hc_pre_norm(dl.h, dl.pre, nullptr, D, H, T, g.eps, dl.x, dl.st);   // (the confidence head reads it before the norm)
+        if (g.ernie) {   // (local: ERNIE's drafter collapses its streams as its head does - mhc_contract, its own weights)
+            hc_mix(dl.h, dl.e_dhfn, H * D, H, T, -g.eps, dl.mix, dl.st);
+            hc_head_pre(dl.mix, dl.e_dhsc, dl.e_dhba, H, g.hc_eps, T, dl.a_pre, dl.st);
+            hc_pre_norm(dl.h, dl.a_pre, nullptr, D, H, T, g.eps, dl.x, dl.st);
+        } else
+            hc_pre_norm(dl.h, dl.pre, nullptr, D, H, T, g.eps, dl.x, dl.st);   // (the confidence head reads it before the norm)
         Dev& hd = devs[(size_t) head_dev];
         // (through the host to the head's device, and to the head group's other members - the last block's device can
         // be the head group's lead itself, a group of every GPU, or one of its other members; DS4_DECODE_TRIM 8: by
@@ -18210,6 +18227,7 @@ struct Model::Impl {
                 float* row = hd.logits + (size_t) i * V;
                 if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
                 else markov_add(row, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
+                if (g.ernie) multimax(row, (size_t) V, hd.e_mmr, hd.e_mmt, hd.st);   // (local: as the trunk's logits)
                 if (drafts_q) {
                     sp.counter = dq_counter + (uint64_t) i;
                     maya::kernels::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
@@ -18268,6 +18286,7 @@ struct Model::Impl {
                     float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
                     if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
                     else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
+                    if (g.ernie) multimax(row, (size_t) e.mk_vn, e.e_mmr, e.e_mmt, e.st);   // (local: elementwise)
                     argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) i * nm + m) * 4, seq, e.st);
                     markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq, e.mk_ints + i + 1, h_mk_embed, e.mk_erow, R,
                                 e.st);
@@ -23761,7 +23780,7 @@ struct Model::Impl {
         std::vector<Cand> cand;
         double all_hits = 0;
         for (Layer& l : L) {
-            if (l.n_exp <= 0 || l.slot.empty()) continue;
+            if (l.n_exp <= 0 || l.slot.empty() || l.mtp) continue;   // (local: the DSpark blocks' experts stay off it)
             for (int e = 0; e < l.n_exp; ++e) all_hits += pf.empty() ? 0 : pf[(size_t) l.il * g.n_exp + e];
             if (gg::expert_type(l.lay, 0) != gg::expert_type(l.lay, 1)) continue;   // (the two-pass layers)
             size_t b = 0;
@@ -23888,7 +23907,7 @@ struct Model::Impl {
                   std::to_string(g.lat) + ")";
             return false;
         }
-        o.dspark = false;   // (a GGUF set has no draft blocks; nor a vision tower)
+        o.dspark = o.dspark && g.n_mtp > 0;   // (local: Baidu's drafter when the pack merges it; no vision tower)
         o.vision = false;
         // (verify windows: the HCA layers' rings and compressors are backed up as V4.1's; the MLA caches are rows by
         //  position - a rejected draft's are written again by the next window)
@@ -24025,17 +24044,18 @@ struct Model::Impl {
         if (!ok) return false;
         l.sink += (size_t) h0;   // (a member's heads' sinks)
         if (!l.mla) {
-            if (l.ratio <= 1 || !l.kv_src) {
+            if (!l.mtp && (l.ratio <= 1 || !l.kv_src)) {   // (local: a DSpark block - window attention alone)
                 err = l.name + ": an HCA layer without its own compressor (ratio " + std::to_string(l.ratio) + ")";
                 return false;
             }
             for (int gi = 0; gi < l.ogn; ++gi)
                 if (!mat(d, A + "wo_a.slice." + std::to_string(l.og0 + gi), l.wo_a[gi], err, acct)) return false;
             const std::string C = A + "compressor.";
-            if (!mat(d, C + "wkv", l.c_wkv, err, acct) || !mat(d, C + "wgate", l.c_wgate, err, acct) ||
-                !f32(d, C + "norm.weight", l.c_norm, err, acct, (size_t) g.hd) ||
-                !f32(d, C + "ape", l.c_ape, err, acct, (size_t) l.ratio * g.hd) ||
-                !dalloc(d, l.c_kv, (size_t) l.ratio * g.hd, err) || !dalloc(d, l.c_score, (size_t) l.ratio * g.hd, err))
+            if (!l.mtp &&
+                (!mat(d, C + "wkv", l.c_wkv, err, acct) || !mat(d, C + "wgate", l.c_wgate, err, acct) ||
+                 !f32(d, C + "norm.weight", l.c_norm, err, acct, (size_t) g.hd) ||
+                 !f32(d, C + "ape", l.c_ape, err, acct, (size_t) l.ratio * g.hd) ||
+                 !dalloc(d, l.c_kv, (size_t) l.ratio * g.hd, err) || !dalloc(d, l.c_score, (size_t) l.ratio * g.hd, err)))
                 return false;
         } else {
             const std::string I = A + "indexer.";
@@ -24118,9 +24138,9 @@ struct Model::Impl {
         fr.rd = g.rd;
         fr.pos = (int) p0;
         fr.vpp = NH;
-        fr.freqs = d.freqs_comp;
+        fr.freqs = l.ratio ? d.freqs_comp : d.freqs_win;   // (local: a DSpark block - plain RoPE, as its ring is seeded)
         finish(d.q, T * NH, HD, HD, fr, s);
-        const int nmax = (int) ((p0 + T) / l.ratio);
+        const int nmax = l.ratio > 0 ? (int) ((p0 + T) / l.ratio) : 0;   // (a block: attn_core's own selection)
         if (nmax > 0) iota_rows(d.topk, T, nmax, (int) topk_stride(), s);
         if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
         ernie_vha(L0, l, mi, d, d.o, T, NH, HD, (size_t) HQ, (size_t) HD, d.e_qa, s);   // (e_qa: an MLA layer's, free)
@@ -24496,8 +24516,8 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
-        if (wp.nrow > 0 || l.mtp) {
-            err = "ERNIE-5.5: a multi step or a draft block is not covered yet";
+        if (wp.nrow > 0) {   // (local: a DSpark block runs as a window's rows - attn_core's l.mtp path)
+            err = "ERNIE-5.5: a multi step is not covered yet";
             return false;
         }
         // the attention: this block's pre / post / comb from the streams (the RMS's epsilon outside the root: -eps)

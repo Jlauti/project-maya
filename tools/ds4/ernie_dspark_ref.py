@@ -272,6 +272,7 @@ class Drafter:
         """emb [T, D] at positions p0.. -> the collapsed rows [T, D], each block's routes"""
         h = emb.unsqueeze(1).repeat(1, self.hc, 1)
         routes = []
+        self.streams = []   # (each block's stream as it leaves it: --dump compares the engine's)
         for b in range(self.nb):
             B = "model.mtp.%d." % b
             res = h
@@ -283,6 +284,7 @@ class Drafter:
             y, idx = self.moe(b, rms(x, self.W(B + "post_attention_layernorm.weight"), self.eps))
             routes.append(idx)
             h = self.hc_post(y, res, post, comb)
+            self.streams.append(h)
         fn = self.W("model.mtp.mhc_contract.hc_head_fn")
         fn = fn.T if fn.shape[0] == self.hc * self.D else fn
         xf = h.flatten(1)
@@ -328,6 +330,9 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--cache-gb", type=float, default=4.0, help="decoded experts kept (F16)")
     ap.add_argument("--out", help="(--accept) a JSON of the rounds")
+    ap.add_argument("--dump", metavar="BIN", help="maya-ds4's DS4_DSPARK_DUMP: its seeds replayed, its rounds checked")
+    ap.add_argument("--rounds", type=int, default=4, help="(--dump) draft rounds to check (from --skip)")
+    ap.add_argument("--skip", type=int, default=0, help="(--dump) draft rounds to pass over first")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     sd = pathlib.Path(a.shards)
@@ -353,8 +358,89 @@ def main() -> int:
         return 0 if ok else 1
     if a.accept:
         return accept(dr, trunk, a)
-    ap.error("one of --synthetic, --check-pack, --accept")
+    if a.dump:
+        return dump_check(dr, trunk, a)
+    ap.error("one of --synthetic, --check-pack, --accept, --dump")
     return 2
+
+
+def dump_records(path, nb, hc, win, hd, D):
+    """maya-ds4's DS4_DSPARK_DUMP: 'S' seeds (the first position, the taps), 'D' draft rounds (the block's position, y,
+    the drafts, their confidences, the collapsed rows before the norm, then per block the ring it read - BF16, its
+    slots as they lie - and the stream it left)"""
+    with open(path, "rb") as f:
+        while True:
+            hb = f.read(32)
+            if len(hb) < 32:
+                return
+            kind, a, b, c = struct.unpack("<4q", hb)
+            if kind == ord("S"):
+                yield "S", a, np.frombuffer(f.read(b * c * 4), np.float32).reshape(b, c)
+            elif kind == ord("D"):
+                T = c
+                toks = np.frombuffer(f.read(T * 4), np.int32)
+                conf = np.frombuffer(f.read(T * 4), np.float32)
+                x = np.frombuffer(f.read(T * D * 4), np.float32).reshape(T, D)
+                rings, streams = [], []
+                for _ in range(nb):
+                    r = np.frombuffer(f.read(win * hd * 2), np.uint16).reshape(win, hd)
+                    rings.append((r.astype(np.uint32) << 16).view(np.float32))
+                    streams.append(np.frombuffer(f.read(T * hc * D * 4), np.float32).reshape(T, hc, D))
+                yield "D", (a, b, T, toks, conf, x, rings, streams), None
+            else:
+                raise SystemExit("dump: record %d" % kind)
+
+
+def rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a - b).norm() / b.norm().clamp_min(1e-30))
+
+
+def dump_check(dr: Drafter, trunk: Trunk, a) -> int:
+    """the engine's seeds replayed into the oracle's rings, then its rounds against the oracle's: each block's ring and
+    stream, the collapsed rows, the confidences (on the engine's chain), the drafts (the oracle's own greedy chain)"""
+    seen = done = 0
+    worst_x = worst_c = 0.0
+    agree = total = 0
+    for kind, v, taps in dump_records(a.dump, dr.nb, dr.hc, dr.win, dr.HD, dr.D):
+        if kind == "S":
+            dr.seed(v, torch.from_numpy(taps.copy()))
+            continue
+        p0, y, T, toks, conf, xd, rings, streams = v
+        seen += 1
+        if seen <= a.skip:
+            continue
+        t0 = time.time()
+        ref_t, ref_c, xh, routes = dr.draft(trunk, int(y), int(p0), int(T))
+        for b in range(dr.nb):
+            ps = [p for p in range(max(0, p0 - dr.win), p0) if p in dr.ring[b]]
+            er = torch.from_numpy(rings[b][[p % dr.win for p in ps]].copy())
+            rr = torch.stack([dr.ring[b][p] for p in ps])
+            print("  block %d: ring rel err %.4f (%d rows), stream rel err %.4f, routes row 0 %s" % (
+                b, rel(er, rr), len(ps), rel(torch.from_numpy(streams[b].copy()), dr.streams[b]),
+                sorted(routes[b][0].tolist())), flush=True)
+        ex = torch.from_numpy(xd.copy())
+        prev = [int(y)] + [int(t) for t in toks[:-1]]   # (the confidences on the engine's own chain)
+        w1 = dr.W("model.mtp.markov_head.markov_w1.weight")
+        cw = dr.W("model.mtp.confidence_head.projection.weight")[0]
+        cf = torch.sigmoid(torch.cat([xh, w1[:, prev].T], -1) @ cw)
+        rerr = ((ex - xh).norm(dim=-1) / xh.norm(dim=-1)).tolist()
+        cos = F.cosine_similarity(ex, xh, dim=-1).tolist()
+        dc = (torch.from_numpy(conf.copy()) - cf).abs().tolist()
+        worst_x, worst_c = max(worst_x, max(rerr)), max(worst_c, max(dc))
+        same = sum(int(r == int(t)) for r, t in zip(ref_t, toks))
+        agree += same
+        total += T
+        print("round %d (pos %d, y %d, %.0f s): hidden rel err %s, cos %s; conf engine %s ref %s; drafts engine %s ref "
+              "%s (%d of %d)" % (
+                  seen, p0, y, time.time() - t0, " ".join("%.4f" % r for r in rerr), " ".join("%.5f" % c for c in cos),
+                  " ".join("%.3f" % c for c in conf.tolist()), " ".join("%.3f" % c for c in cf.tolist()),
+                  list(map(int, toks)), ref_t, same, T), flush=True)
+        done += 1
+        if done >= a.rounds:
+            break
+    print("DUMP CHECK: %d rounds, worst hidden rel err %.4f, worst conf diff %.4f, drafts agree %d of %d" % (
+        done, worst_x, worst_c, agree, total))
+    return 0 if done > 0 else 1
 
 
 def check_pack(ck: Ckpt, d: pathlib.Path, sample: int) -> int:
