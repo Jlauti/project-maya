@@ -995,6 +995,7 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int], window_s: flo
 # conversation (it reads the same setting); 0: no keys, every GEN line as before.  MAYA_DS4_RESTORE_TAIL (512): how far
 # before the prompt's end the tail point sits (0: none); it goes as tail=, not in marks=, because the engine leaves it
 # out where its read stop costs more than reading those tokens again (most experts outside VRAM, #668).
+RESTORE_NEAR = 256          # (local) the answer-before point closer than this to the last turn replaces it: one stop
 RESTORE_LEAST = 1024        # no point before this many tokens: such a start is read again in about the time a point costs
 
 
@@ -1008,6 +1009,13 @@ def restore_point_settings(env=None) -> tuple[bool, int]:
         except ValueError:
             return default
     return whole("MAYA_DS4_RESTORE_POINTS", 4) > 0, whole("MAYA_DS4_RESTORE_TAIL", 512)
+
+
+def restore_prev_on(env=None) -> bool:
+    """(local) MAYA_DS4_RESTORE_PREV (on; 0 = off): a restore point at the start of the answer before the last user
+    turn too (ernie_restore_points' prev)."""
+    env = os.environ if env is None else env
+    return str(env.get("MAYA_DS4_RESTORE_PREV", "1")).strip() != "0"
 
 
 def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTORE_LEAST) -> dict:
@@ -1036,6 +1044,56 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
         out["shared"] = first
     if last is not None and last >= least and last != first:
         marks.append(last)
+    t = len(ids) - tail
+    if tail > 0 and t >= least and (last is None or t > last):
+        out["tail"] = t
+    if marks:
+        out["marks"] = sorted(marks)
+    return out
+
+
+def ernie_restore_points(ids, start_id, role_ids, tail=512, least=RESTORE_LEAST, prev=True) -> dict:
+    """(local) deepseek_restore_points for ERNIE-5.5-Flash's format -> {"marks": [pos, ...], "tail": pos, "shared": pos}
+    ({}: none).  A turn opens with <|ernie:im_start|> (`start_id`, a special token: text inside a message never encodes
+    to it) and its role's piece right after it (`role_ids`: "user", "tool", "system", "assistant" -> its first id):
+    <|ERNIE_MASK|><|ernie:im_start|>system ...<|ernie:im_end|> then the turns.  The same points as DeepSeek's:
+
+    - "shared": the start of the first user (or tool) turn - the end of the system block and its tools;
+    - the start of the last user or tool turn (or of a system turn after the first user turn);
+    - (`prev`) the start of the answer before that turn;
+    - "tail": `tail` tokens before the end, when the last turn is longer than that.
+    Positions under `least` are left out.  Without these the engine kept only the end of the last prompt, so an agent
+    whose next prompt changed anything before it (a fresh request behind the same system prompt, a notes block that
+    moves) had its whole prompt read again."""
+    if start_id is None or len(ids) < 3:
+        return {}
+    user, tool, system, assistant = (role_ids.get(r) for r in ("user", "tool", "system", "assistant"))
+    first = last = None
+    for i in range(len(ids) - 1):
+        if ids[i] != start_id:
+            continue
+        r = ids[i + 1]
+        if r is not None and (r == user or r == tool):
+            first = i if first is None else first
+            last = i
+        elif r is not None and r == system and first is not None:
+            last = i
+    before = None
+    if prev and assistant is not None and last is not None:
+        for i in range(last - 1, first, -1):
+            if ids[i] == start_id and ids[i + 1] == assistant:
+                before = i
+                break
+    marks, out = [], {}
+    if first is not None and first >= least:
+        out["shared"] = first
+    if last is not None and last >= least and last != first:
+        marks.append(last)
+    if before is not None and before >= least and before != first and before not in marks:
+        if marks and marks[-1] - before < RESTORE_NEAR:
+            marks[-1] = before        # (a short answer: one read stop there covers both)
+        else:
+            marks.append(before)
     t = len(ids) - tail
     if tail > 0 and t >= least and (last is None or t > last):
         out["tail"] = t
@@ -3179,6 +3237,13 @@ class Service:
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
         self.ling_human_seq = list(self.tok.encode("<role>HUMAN</role>")) if getattr(template, "ling", False) else []
+        # (local) ERNIE-5.5's turn opener and each role's piece after it (ernie_restore_points)
+        self.ernie_turn = None
+        if getattr(template, "ernie", False):
+            st = (_special_ids("<|ernie:im_start|>") or [None])[0]
+            roles = {r: list(self.tok.encode(r)) for r in ("user", "tool", "system", "assistant")}
+            if st is not None and all(len(v) == 1 for v in roles.values()):
+                self.ernie_turn = (st, {r: v[0] for r, v in roles.items()})
         # ... and a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just
         # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<｜User｜>",
@@ -5332,6 +5397,11 @@ class Service:
                 if on and getattr(self.template, "deepseek", False):
                     pts = (deepseek_restore_points_fast if prompt_memo_on() and isinstance(ids, list)
                            else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail)
+                    if pts:
+                        sampling = {**(sampling or {}), "_restore": pts}
+                elif on and getattr(self.template, "ernie", False) and getattr(self, "ernie_turn", None):
+                    pts = ernie_restore_points(ids, self.ernie_turn[0], self.ernie_turn[1], tail,
+                                               prev=restore_prev_on())   # (local)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
                 elif on and getattr(self.template, "ling", False) and self.ling_human_seq:
