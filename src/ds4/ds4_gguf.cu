@@ -105,28 +105,53 @@ __global__ void __launch_bounds__(kThreads) f8_mv_kernel(const BfJobs J) {
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-    for (int i = lane * 16; i < b.k; i += 512) {
-        const uint4 q = *(const uint4*) (w + i);
-        const uint32_t wq[4] = {q.x, q.y, q.z, q.w};
-        float wf[16];
+    // (DS4_F8_AHEAD steps' weights and scales loaded before the first of them is used: a row's loads in flight
+    //  together, not one step's at a time - a short row's few steps were each a full memory round trip; the same
+    //  arithmetic in the same order, so the same bits.  HIP builds load 4 ahead; CUDA builds keep the one-step loop
+    //  (DS4_F8_AHEAD=1) until measured there)
+#ifndef DS4_F8_AHEAD
+#if defined(MAYA_USE_HIP)
+#define DS4_F8_AHEAD 4
+#else
+#define DS4_F8_AHEAD 1
+#endif
+#endif
+    constexpr int U = DS4_F8_AHEAD;
+    for (int i0 = lane * 16; i0 < b.k; i0 += 512 * U) {
+        uint4 qa[U];
+        float sba[U];
 #pragma unroll
-        for (int j = 0; j < 16; ++j) wf[j] = e4m3_value((wq[j >> 2] >> (8 * (j & 3))) & 0xffu);
-        const float sb = __ldg(srow + (i >> 7));
-#pragma unroll
-        for (int c = 0; c < NC; ++c)
-            if (c < b.ncol) {
-                const float4* xp = (const float4*) (b.x + c * b.xcs + i);
-                float a = 0.0f;
-#pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const float4 x4 = __ldg(xp + v);
-                    a = fmaf(wf[4 * v], x4.x, a);
-                    a = fmaf(wf[4 * v + 1], x4.y, a);
-                    a = fmaf(wf[4 * v + 2], x4.z, a);
-                    a = fmaf(wf[4 * v + 3], x4.w, a);
-                }
-                acc[c] = fmaf(a, sb, acc[c]);
+        for (int u = 0; u < U; ++u)
+            if (i0 + 512 * u < b.k) {
+                qa[u] = *(const uint4*) (w + i0 + 512 * u);
+                sba[u] = __ldg(srow + ((i0 + 512 * u) >> 7));
             }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int i = i0 + 512 * u;
+            if (i >= b.k) break;
+            const uint4 q = qa[u];
+            const uint32_t wq[4] = {q.x, q.y, q.z, q.w};
+            float wf[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) wf[j] = e4m3_value((wq[j >> 2] >> (8 * (j & 3))) & 0xffu);
+            const float sb = sba[u];
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < b.ncol) {
+                    const float4* xp = (const float4*) (b.x + c * b.xcs + i);
+                    float a = 0.0f;
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const float4 x4 = __ldg(xp + v);
+                        a = fmaf(wf[4 * v], x4.x, a);
+                        a = fmaf(wf[4 * v + 1], x4.y, a);
+                        a = fmaf(wf[4 * v + 2], x4.z, a);
+                        a = fmaf(wf[4 * v + 3], x4.w, a);
+                    }
+                    acc[c] = fmaf(a, sb, acc[c]);
+                }
+        }
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c)
