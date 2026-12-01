@@ -23680,15 +23680,17 @@ struct Model::Impl {
     std::vector<void*> rx_ctx;
     std::vector<float> rx_out;
     bool rx_dead = false;
+    bool rx_v2 = false;   // (local, window campaign: the library has submit_rows - a verify window's picks to it too)
     int64_t rx_experts = 0;
     double rx_wait_ms = 0;
     // the helper's calls on a thread of their own: the runtime's host work for a submit and its wait (copies, launches,
     // the synchronize) side by side with the CPU lane's experts instead of before them
-    struct RxJob {
+    struct RxJob {   // (rows 0: a decode step's submit; 1..16: a window's submit_rows, cnt[] a row, sl / w row after row)
         int ctx = -1;
-        uint32_t n = 0;
-        uint32_t sl[16];
-        float w[16];
+        uint32_t n = 0, rows = 0;
+        uint32_t cnt[16];
+        uint32_t sl[256];
+        float w[256];
         const float* x = nullptr;
         bool ok = false;
         char msg[512];
@@ -23712,11 +23714,17 @@ struct Model::Impl {
             seen = r;
             RxJob& j = rx_job;
             j.msg[0] = 0;
-            j.ok = rx_api->submit(rx_ctx[(size_t) j.ctx], j.n, j.sl, j.w, j.x, j.msg, sizeof j.msg) == 0 &&
+            j.ok = (j.rows == 0 ? rx_api->submit(rx_ctx[(size_t) j.ctx], j.n, j.sl, j.w, j.x, j.msg, sizeof j.msg)
+                                : rx_api->submit_rows(rx_ctx[(size_t) j.ctx], j.rows, j.cnt, j.sl, j.w, j.x, j.msg,
+                                                      sizeof j.msg)) == 0 &&
                    rx_api->wait(rx_ctx[(size_t) j.ctx], rx_out.data(), j.msg, sizeof j.msg) == 0;
             rx_done.store(r, std::memory_order_release);
             rx_done.notify_one();
         }
+    }
+    static bool rx_win_on() {   // (DS4_RX_WIN=0: a verify window's picks of the helper's experts on the CPU lane)
+        static const bool on = std::getenv("DS4_RX_WIN") == nullptr || std::atoi(std::getenv("DS4_RX_WIN")) != 0;
+        return on;
     }
     bool ernie_rx_setup(std::string& err) {
         const char* lib = std::getenv("DS4_ERNIE_RX");
@@ -23728,8 +23736,10 @@ struct Model::Impl {
 #else
         void* h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
         auto fn = h ? reinterpret_cast<ernx_get_api_fn>(dlsym(h, "ernx_get_api")) : nullptr;
-        rx_api = fn ? fn(1) : nullptr;
-        if (rx_api == nullptr || rx_api->size < sizeof(ernx_api)) {
+        rx_api = fn ? fn(2) : nullptr;   // (local: version 2's submit_rows for verify windows; a version 1 library steps only)
+        rx_v2 = rx_api != nullptr && rx_api->version >= 2 && rx_api->size >= sizeof(ernx_api);
+        if (!rx_v2) rx_api = fn ? fn(1) : nullptr;
+        if (rx_api == nullptr || rx_api->size < ERNX_API_V1_SIZE) {
             const char* e = dlerror();
             std::fprintf(stderr, "ds4: DS4_ERNIE_RX: cannot load %s%s%s - not used\n", lib, e ? ": " : "", e ? e : "");
             rx_api = nullptr;
@@ -23818,7 +23828,11 @@ struct Model::Impl {
                 ++n_up;
             }
         }
-        rx_out.assign((size_t) g.edim(), 0.0f);
+        rx_out.assign((size_t) g.edim() * 16, 0.0f);   // (a window's rows: submit_rows)
+        if (!rx_ctx.empty())
+            std::fprintf(stderr, "ds4: DS4_ERNIE_RX: verify windows %s\n",
+                         rx_v2 && rx_win_on() ? "on the helper too (submit_rows)"
+                                              : rx_v2 ? "on the CPU lane (DS4_RX_WIN=0)" : "on the CPU lane (a version 1 library)");
         if (!rx_ctx.empty()) {
             rx_th = std::thread([this] { rx_loop(); });
             rx_stop.f = [this] {
@@ -24214,6 +24228,22 @@ struct Model::Impl {
         std::vector<uint32_t> rx_sl;
         std::vector<float> rx_w;
         std::vector<int> rx_e;
+        // (local, window campaign: a verify window's picks of the helper's experts - each row's to the helper, as a
+        //  decode step's are; an expert whose rows have no room left (16 a row) on the CPU lane)
+        const bool rx_win = lead && rx_api != nullptr && rx_v2 && !rx_dead && spec_win && T > 1 && T <= 16 && rx_win_on() &&
+                            L0.rx_ctx >= 0 && !L0.rx_slot.empty();
+        struct RxPick {
+            int e, t;
+            float w;
+            uint32_t sl;
+        };
+        std::vector<RxPick> rxw;
+        int rxw_n[16] = {};
+        auto rx_room = [&](const std::vector<std::pair<int, int>>& pe) {
+            for (const auto& tp : pe)
+                if (rxw_n[tp.first] >= 16) return false;
+            return true;
+        };
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < l.k_exp; ++i) {
                 const int e = hidx[t * PK + i];
@@ -24249,6 +24279,11 @@ struct Model::Impl {
                 rx_sl.push_back((uint32_t) l.rx_slot[(size_t) e]);
                 rx_w.push_back(h_w[pe[0].second]);   // (T == 1: token 0's pick)
                 rx_e.push_back(e);
+            } else if (rx_win && L0.rx_slot[(size_t) e] >= 0 && rx_room(pe)) {
+                for (const auto& tp : pe) {
+                    rxw.push_back({e, tp.first, h_w[tp.first * PK + tp.second], (uint32_t) l.rx_slot[(size_t) e]});
+                    ++rxw_n[tp.first];
+                }
             } else
                 for (size_t a = 0; a < pe.size(); a += kc::kExl3CpuMaxN) {
                     Ent en;
@@ -24265,13 +24300,13 @@ struct Model::Impl {
         }
         // the helper's share: launched before the GPU's and the CPU lane's own, so the three run side by side (refused:
         // those picks on the CPU lane, and the helper not asked again)
-        auto to_cpu = [&](int e, float wv) {
+        auto to_cpu = [&](int e, float wv, int t) {
             Ent en;
             en.e = e;
             en.slot0 = nslots;
             en.n = 1;
-            en.tok[0] = 0;
-            cpu_rows.push_back({0, wv});
+            en.tok[0] = t;
+            cpu_rows.push_back({t, wv});
             ++nslots;
             ents.push_back(en);
         };
@@ -24288,6 +24323,28 @@ struct Model::Impl {
             for (uint32_t i = 0; i < j.n; ++i) {
                 j.sl[i] = rx_sl[i];
                 j.w[i] = rx_w[i];
+            }
+            j.rows = 0;
+            j.x = h_x;
+            rx_tick = rx_req.load(std::memory_order_relaxed) + 1;
+            rx_req.store(rx_tick, std::memory_order_release);
+            rx_req.notify_one();
+            rx_go = true;
+        }
+        if (!rxw.empty()) {   // (a window's: row after row, each row's picks in expert order)
+            RxJob& j = rx_job;
+            j.ctx = l.rx_ctx;
+            j.rows = (uint32_t) T;
+            j.n = 0;
+            for (int t = 0; t < T; ++t) {
+                j.cnt[t] = 0;
+                for (const RxPick& p : rxw)
+                    if (p.t == t) {
+                        j.sl[j.n] = p.sl;
+                        j.w[j.n] = p.w;
+                        ++j.n;
+                        ++j.cnt[t];
+                    }
             }
             j.x = h_x;
             rx_tick = rx_req.load(std::memory_order_relaxed) + 1;
@@ -24362,22 +24419,31 @@ struct Model::Impl {
                     else cpu_relax();
                 const char* msg = rx_job.msg;
                 if (rx_job.ok) {
-                    for (int e = 0; e < E; ++e) h_part[e] += rx_out[(size_t) e];
-                    rx_experts += (int64_t) rx_sl.size();
-                    st.helper_experts += (int64_t) rx_sl.size();
+                    const size_t nr = rxw.empty() ? 1 : (size_t) T;   // (a window's: each row's sum into its row)
+                    for (size_t i = 0; i < nr * (size_t) E; ++i) h_part[i] += rx_out[i];
+                    const int64_t nh = rxw.empty() ? (int64_t) rx_sl.size() : (int64_t) rxw.size();
+                    rx_experts += nh;
+                    st.helper_experts += nh;
                 } else {
                     rx_fail("wait", msg);
                     const int base = nslots;
                     std::vector<Ent> late;
                     ents.clear();
-                    for (size_t i = 0; i < rx_e.size(); ++i) to_cpu(rx_e[i], rx_w[i]);
+                    for (size_t i = 0; i < rx_e.size(); ++i) to_cpu(rx_e[i], rx_w[i], 0);
+                    for (const RxPick& p : rxw) to_cpu(p.e, p.w, p.t);
                     late.swap(ents);
                     for (Ent& en : late) en.slot0 -= base;
-                    cpu_experts(l, h_x, late, (size_t) E);
-                    for (int sl = 0; sl < (int) late.size(); ++sl) {
-                        const float wv = cpu_rows[(size_t) (base + sl)].second;
-                        const float* y = c_yd.data() + (size_t) sl * E;
-                        for (int e = 0; e < E; ++e) h_part[e] += wv * y[e];
+                    for (size_t a = 0; a < late.size(); a += (size_t) kSlots) {   // (the lane's buffers: kSlots a call)
+                        std::vector<Ent> part(late.begin() + (std::ptrdiff_t) a,
+                                              late.begin() + (std::ptrdiff_t) std::min(late.size(), a + (size_t) kSlots));
+                        for (Ent& en : part) en.slot0 -= (int) a;
+                        cpu_experts(l, h_x, part, (size_t) E);
+                        for (int sl = 0; sl < (int) part.size(); ++sl) {
+                            const auto& cr = cpu_rows[(size_t) base + a + (size_t) sl];
+                            const float* y = c_yd.data() + (size_t) sl * E;
+                            float* o = h_part + (size_t) cr.first * E;
+                            for (int e = 0; e < E; ++e) o[e] += cr.second * y[e];
+                        }
                     }
                     st.cpu_experts += (int64_t) late.size();
                 }

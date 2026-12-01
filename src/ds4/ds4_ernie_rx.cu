@@ -30,6 +30,7 @@ namespace gg = maya::ds4::gguf;
 namespace x3 = maya::kernels::exl3;
 
 constexpr int kMax = 16, kCall = 8;   // experts a submit; a kernel call's (the token path's plan width)
+constexpr int kRows = 16, kLaunch = kRows * 2;   // (submit_rows: rows a submit; kernel calls, kMax / kCall a row)
 
 struct GpuError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -60,13 +61,14 @@ struct Ctx {
     std::mutex mu;
     bool poisoned = false, pending = false;
     int parts = 0;
+    int rows = 0, rl0[kRows] = {}, rpn[kRows] = {};   // the last submit's rows; each row's first call and calls
     cudaStream_t s = nullptr;
     unsigned char* pool = nullptr;
     size_t stride = 0;
-    float *x = nullptr, *h = nullptr, *out = nullptr;   // device: x [dim], h [8][ff], out [2][dim]
-    unsigned long long* plan_ptr = nullptr;             // device [2][8]
-    float* plan_w = nullptr;                            // device [2][8]
-    float *hx = nullptr, *hout = nullptr;               // pinned: x, out [2][dim]
+    float *x = nullptr, *h = nullptr, *out = nullptr;   // device: x [kRows][dim], h [8][ff], out [kLaunch][dim]
+    unsigned long long* plan_ptr = nullptr;             // device [kLaunch][8]
+    float* plan_w = nullptr;                            // device [kLaunch][8]
+    float *hx = nullptr, *hout = nullptr;               // pinned: x, out [kLaunch][dim]
     unsigned long long* hplan = nullptr;
     float* hw = nullptr;
     x3::ExpertLayout lay;
@@ -100,15 +102,16 @@ int create(const ernx_config* cfg, void** opaque, char* err, size_t n) {
         ck(cudaStreamCreateWithFlags(&c->s, cudaStreamNonBlocking));
         require(gg::prepare(c->s), "scratch");
         ck(cudaMalloc(reinterpret_cast<void**>(&c->pool), c->stride * cfg->slots));
-        ck(cudaMalloc(reinterpret_cast<void**>(&c->x), size_t(cfg->dim) * 4));
+        ck(cudaMalloc(reinterpret_cast<void**>(&c->x), size_t(kRows) * cfg->dim * 4));
         ck(cudaMalloc(reinterpret_cast<void**>(&c->h), size_t(kCall) * cfg->ff * 4));
-        ck(cudaMalloc(reinterpret_cast<void**>(&c->out), 2 * size_t(cfg->dim) * 4));
-        ck(cudaMalloc(reinterpret_cast<void**>(&c->plan_ptr), 2 * kCall * sizeof(unsigned long long)));
-        ck(cudaMalloc(reinterpret_cast<void**>(&c->plan_w), 2 * kCall * sizeof(float)));
-        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hx), size_t(cfg->dim) * 4, cudaHostAllocDefault));
-        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hout), 2 * size_t(cfg->dim) * 4, cudaHostAllocDefault));
-        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hplan), 2 * kCall * sizeof(unsigned long long), cudaHostAllocDefault));
-        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hw), 2 * kCall * sizeof(float), cudaHostAllocDefault));
+        ck(cudaMalloc(reinterpret_cast<void**>(&c->out), size_t(kLaunch) * cfg->dim * 4));
+        ck(cudaMalloc(reinterpret_cast<void**>(&c->plan_ptr), kLaunch * kCall * sizeof(unsigned long long)));
+        ck(cudaMalloc(reinterpret_cast<void**>(&c->plan_w), kLaunch * kCall * sizeof(float)));
+        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hx), size_t(kRows) * cfg->dim * 4, cudaHostAllocDefault));
+        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hout), size_t(kLaunch) * cfg->dim * 4, cudaHostAllocDefault));
+        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hplan), kLaunch * kCall * sizeof(unsigned long long),
+                         cudaHostAllocDefault));
+        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hw), kLaunch * kCall * sizeof(float), cudaHostAllocDefault));
         c->filled.assign(cfg->slots, 0);
         c->stats.pool_bytes = c->stride * cfg->slots;
         *opaque = c;
@@ -149,49 +152,73 @@ int upload(void* opaque, uint32_t slot, const void* blob, size_t bytes, char* er
     });
 }
 
-int submit(void* opaque, uint32_t count, const uint32_t* slots, const float* w, const float* x, char* err, size_t n) {
+int submit_rows(void* opaque, uint32_t rows, const uint32_t* count, const uint32_t* slots, const float* w,
+                const float* x, char* err, size_t n) {
     return invoke(opaque, err, n, [&](Ctx& c) {
         require(!c.pending, "a submit is already in flight");
-        require(count >= 1 && count <= kMax && slots && w && x, "bad submit arguments");
-        const int D = c.cfg.dim;
-        std::memcpy(c.hx, x, size_t(D) * 4);
-        ck(cudaMemcpyAsync(c.x, c.hx, size_t(D) * 4, cudaMemcpyHostToDevice, c.s));
-        c.parts = (int) ((count + kCall - 1) / kCall);
-        for (int p = 0; p < c.parts; ++p) {
-            const int i0 = p * kCall, k = std::min<int>(kCall, (int) count - i0);
-            for (int i = 0; i < kCall; ++i) {
-                c.hplan[p * kCall + i] = 0;
-                c.hw[p * kCall + i] = 0.0f;
-            }
-            for (int i = 0; i < k; ++i) {
-                const uint32_t sl = slots[i0 + i];
-                require(sl < c.cfg.slots && c.filled[sl], "slot not filled");
-                c.hplan[p * kCall + i] = (unsigned long long) (c.pool + size_t(sl) * c.stride);
-                c.hw[p * kCall + i] = w[i0 + i];
-            }
-            ck(cudaMemcpyAsync(c.plan_ptr + p * kCall, c.hplan + p * kCall, kCall * sizeof(unsigned long long),
-                               cudaMemcpyHostToDevice, c.s));
-            ck(cudaMemcpyAsync(c.plan_w + p * kCall, c.hw + p * kCall, kCall * sizeof(float), cudaMemcpyHostToDevice,
-                               c.s));
-            x3::MoeArgs a;
-            a.plan_ptr = c.plan_ptr + p * kCall;
-            a.plan_w = c.plan_w + p * kCall;
-            a.lay = c.lay;
-            a.k = k;
-            a.n_embd = D;
-            a.n_ff = c.cfg.ff;
-            a.limit = c.cfg.beta;
-            const int e0 = gg::launch_errors();
-            gg::moe_gate_up(a, c.x, c.h, c.s);
-            gg::moe_down(a, c.h, nullptr, c.out + size_t(p) * D, c.s);
-            ck(cudaGetLastError());
-            require(gg::launch_errors() == e0, "a kernel launch failed");
+        require(rows >= 1 && rows <= kRows && count && slots && w && x, "bad submit arguments");
+        uint32_t total = 0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            require(count[r] <= kMax, "bad submit arguments");
+            total += count[r];
         }
-        ck(cudaMemcpyAsync(c.hout, c.out, size_t(c.parts) * D * 4, cudaMemcpyDeviceToHost, c.s));
+        require(total >= 1, "bad submit arguments");
+        const int D = c.cfg.dim;
+        // the plans first (a call a row's 1..8 experts), checked before anything is queued
+        int nl = 0;
+        uint32_t at = 0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            c.rl0[r] = nl;
+            c.rpn[r] = (int) ((count[r] + kCall - 1) / kCall);
+            for (int p = 0; p < c.rpn[r]; ++p, ++nl) {
+                const int i0 = p * kCall, k = std::min<int>(kCall, (int) count[r] - i0);
+                for (int i = 0; i < kCall; ++i) {
+                    c.hplan[nl * kCall + i] = 0;
+                    c.hw[nl * kCall + i] = 0.0f;
+                }
+                for (int i = 0; i < k; ++i) {
+                    const uint32_t sl = slots[at + uint32_t(i0 + i)];
+                    require(sl < c.cfg.slots && c.filled[sl], "slot not filled");
+                    c.hplan[nl * kCall + i] = (unsigned long long) (c.pool + size_t(sl) * c.stride);
+                    c.hw[nl * kCall + i] = w[at + uint32_t(i0 + i)];
+                }
+            }
+            at += count[r];
+        }
+        std::memcpy(c.hx, x, size_t(rows) * D * 4);
+        ck(cudaMemcpyAsync(c.x, c.hx, size_t(rows) * D * 4, cudaMemcpyHostToDevice, c.s));
+        ck(cudaMemcpyAsync(c.plan_ptr, c.hplan, size_t(nl) * kCall * sizeof(unsigned long long), cudaMemcpyHostToDevice,
+                           c.s));
+        ck(cudaMemcpyAsync(c.plan_w, c.hw, size_t(nl) * kCall * sizeof(float), cudaMemcpyHostToDevice, c.s));
+        for (uint32_t r = 0; r < rows; ++r)
+            for (int p = 0; p < c.rpn[r]; ++p) {
+                const int li = c.rl0[r] + p;
+                x3::MoeArgs a;
+                a.plan_ptr = c.plan_ptr + li * kCall;
+                a.plan_w = c.plan_w + li * kCall;
+                a.lay = c.lay;
+                a.k = std::min<int>(kCall, (int) count[r] - p * kCall);
+                a.n_embd = D;
+                a.n_ff = c.cfg.ff;
+                a.limit = c.cfg.beta;
+                const int e0 = gg::launch_errors();
+                gg::moe_gate_up(a, c.x + size_t(r) * D, c.h, c.s);
+                gg::moe_down(a, c.h, nullptr, c.out + size_t(li) * D, c.s);
+                ck(cudaGetLastError());
+                require(gg::launch_errors() == e0, "a kernel launch failed");
+            }
+        ck(cudaMemcpyAsync(c.hout, c.out, size_t(nl) * D * 4, cudaMemcpyDeviceToHost, c.s));
+        c.rows = (int) rows;
+        c.parts = nl;
         c.pending = true;
         ++c.stats.submits;
-        c.stats.experts += count;
+        c.stats.experts += total;
     });
+}
+
+int submit(void* opaque, uint32_t count, const uint32_t* slots, const float* w, const float* x, char* err, size_t n) {
+    if (count < 1) return message("bad submit arguments", err, n);
+    return submit_rows(opaque, 1, &count, slots, w, x, err, n);
 }
 
 int wait(void* opaque, float* out, char* err, size_t n) {
@@ -200,9 +227,16 @@ int wait(void* opaque, float* out, char* err, size_t n) {
         c.pending = false;
         ck(cudaStreamSynchronize(c.s));
         const int D = c.cfg.dim;
-        std::memcpy(out, c.hout, size_t(D) * 4);
-        for (int p = 1; p < c.parts; ++p)
-            for (int e = 0; e < D; ++e) out[e] += c.hout[size_t(p) * D + e];
+        for (int r = 0; r < c.rows; ++r) {   // (a row's calls summed in order, as submit's were)
+            float* o = out + size_t(r) * D;
+            if (c.rpn[r] == 0) {
+                std::fill(o, o + D, 0.0f);
+                continue;
+            }
+            std::memcpy(o, c.hout + size_t(c.rl0[r]) * D, size_t(D) * 4);
+            for (int p = 1; p < c.rpn[r]; ++p)
+                for (int e = 0; e < D; ++e) o[e] += c.hout[size_t(c.rl0[r] + p) * D + e];
+        }
     });
 }
 
@@ -239,8 +273,10 @@ int destroy(void** opaque, char* err, size_t n) {
     return rc;
 }
 
-const ernx_api kApi = {sizeof(ernx_api), 1, create, upload, submit, wait, stats, destroy};
+const ernx_api kApi = {sizeof(ernx_api), 2, create, upload, submit, wait, stats, destroy, submit_rows};
 
 }  // namespace
 
-extern "C" ERNX_EXPORT const ernx_api* ernx_get_api(uint32_t version) { return version == 1 ? &kApi : nullptr; }
+extern "C" ERNX_EXPORT const ernx_api* ernx_get_api(uint32_t version) {
+    return version == 1 || version == 2 ? &kApi : nullptr;   // (version 2: submit_rows too)
+}

@@ -39,7 +39,15 @@ typedef struct ernx_api {
     int (*wait)(void* ctx, float* out, char* err, size_t n);
     int (*stats)(void* ctx, ernx_stats* out, char* err, size_t n);
     int (*destroy)(void** ctx, char* err, size_t n);
+    /// (version 2, local) Starts out[r][dim] = row r's sum, as submit's, over its count[r] (0..16) experts, for rows
+    /// 1..16 (x [rows][dim] F32 and slots / w row after row, read before the call returns); wait() then writes
+    /// out[rows][dim].  One submit of either kind in flight a context.
+    int (*submit_rows)(void* ctx, uint32_t rows, const uint32_t* count, const uint32_t* slots, const float* w,
+                       const float* x, char* err, size_t n);
 } ernx_api;
+
+/// a version 1 library's ernx_api: up to destroy
+#define ERNX_API_V1_SIZE offsetof(ernx_api, submit_rows)
 
 typedef const ernx_api* (*ernx_get_api_fn)(uint32_t version);
 
