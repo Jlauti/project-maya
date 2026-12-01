@@ -24285,28 +24285,32 @@ struct Model::Impl {
         if (nrows > 0) {
             ernie_gather(d.e_lat, ga, nrows, E, d.e_xe, s);
             // (a TP member's part of a VRAM expert: its slot's FFN rows / columns, laid out as its hlay)
-            auto vmat = [&](int e, int r) -> x3::Mat {
-                if (!tp) return L0.vm[(size_t) e][(size_t) r];
-                x3::Mat m{};
-                m.gg_type = gg::expert_type(L0.lay, r);
-                m.fmt = m.gg_type == gg::kTypeMXFP4 ? gg::kFmtMXFP4 : gg::kFmtGG;
-                m.raw = sat(L0, l, L0.slot[(size_t) e], l.hblob) + l.hlay.trellis[r];
-                m.k = r < 2 ? E : FFm;
-                m.n = r < 2 ? FFm : E;
-                return m;
+            //  (job() keeps a pointer to its Mat: these live in tm until the GEMVs are launched)
+            std::vector<x3::Mat> tm(tp ? vex.size() * 3 : 0);
+            for (size_t i = 0; i < tm.size() / 3; ++i)
+                for (int r = 0; r < 3; ++r) {
+                    x3::Mat& m = tm[i * 3 + (size_t) r];
+                    m.gg_type = gg::expert_type(L0.lay, r);
+                    m.fmt = m.gg_type == gg::kTypeMXFP4 ? gg::kFmtMXFP4 : gg::kFmtGG;
+                    m.raw = sat(L0, l, L0.slot[(size_t) vex[i]], l.hblob) + l.hlay.trellis[r];
+                    m.k = r < 2 ? E : FFm;
+                    m.n = r < 2 ? FFm : E;
+                }
+            auto vmat = [&](size_t i, int r) -> const x3::Mat& {
+                return tp ? tm[i * 3 + (size_t) r] : L0.vm[(size_t) vex[i]][(size_t) r];
             };
             std::vector<x3::MvJob> j;
             for (size_t i = 0; i < vex.size(); ++i) {
-                j.push_back(job(vmat(vex[i], 0), d.e_xe + (size_t) vrow0[i] * E, d.e_xg + (size_t) vrow0[i] * FFm, vn[i], E,
+                j.push_back(job(vmat(i, 0), d.e_xe + (size_t) vrow0[i] * E, d.e_xg + (size_t) vrow0[i] * FFm, vn[i], E,
                                 FFm));
-                j.push_back(job(vmat(vex[i], 1), d.e_xe + (size_t) vrow0[i] * E, d.e_xu + (size_t) vrow0[i] * FFm, vn[i], E,
+                j.push_back(job(vmat(i, 1), d.e_xe + (size_t) vrow0[i] * E, d.e_xu + (size_t) vrow0[i] * FFm, vn[i], E,
                                 FFm));
             }
             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
             situ_mul(d.e_xg, d.e_xu, (size_t) nrows * FFm, g.situ_b, g.situ_l, d.e_xh, s);
             j.clear();
             for (size_t i = 0; i < vex.size(); ++i)
-                j.push_back(job(vmat(vex[i], 2), d.e_xh + (size_t) vrow0[i] * FFm, d.e_ed + (size_t) vrow0[i] * E, vn[i],
+                j.push_back(job(vmat(i, 2), d.e_xh + (size_t) vrow0[i] * FFm, d.e_ed + (size_t) vrow0[i] * E, vn[i],
                                 FFm, E));
             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
         }
