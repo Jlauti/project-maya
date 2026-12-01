@@ -5509,6 +5509,58 @@ __global__ void __launch_bounds__(256) vha_mix4_kernel(float* __restrict__ o, co
     }
 }
 
+// (local, ERNIE TP) VHA split by heads over a group: z[t][r][d] = sum over this member's heads h of U[h][r] o[t][h][d]
+// (its part of U^T o - the group's all-reduce sums the parts), then o[t][h][d] += sum_r V[h][r] z[t][r][d] (M = I + V U^T:
+// each head keeps its own value).  A thread a column, a block 256 columns of a token; U / V (H <= 64, R <= 16) in
+// shared memory
+__global__ void __launch_bounds__(256) vha_tp_z_kernel(const float* __restrict__ o, const float* __restrict__ u, int H,
+                                                       int R, int D, size_t ld_t, size_t ld_h, float* __restrict__ z) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float us[64 * 16];
+    for (int i = threadIdx.x; i < H * R; i += blockDim.x) us[i] = u[i];
+    __syncthreads();
+    const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    const float* ot = o + (size_t) t * ld_t + d;
+    float a[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) a[r] = 0.0f;
+    for (int hh = 0; hh < H; ++hh) {
+        const float x = ot[(size_t) hh * ld_h];
+#pragma unroll
+        for (int r = 0; r < 16; ++r)
+            if (r < R) a[r] = fmaf(us[hh * R + r], x, a[r]);
+    }
+    float* zt = z + (size_t) t * R * D + d;
+#pragma unroll
+    for (int r = 0; r < 16; ++r)
+        if (r < R) zt[(size_t) r * D] = a[r];
+}
+__global__ void __launch_bounds__(256) vha_tp_add_kernel(float* __restrict__ o, const float* __restrict__ v,
+                                                         const float* __restrict__ z, int H, int R, int D, size_t ld_t,
+                                                         size_t ld_h) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float vs[64 * 16];
+    for (int i = threadIdx.x; i < H * R; i += blockDim.x) vs[i] = v[i];
+    __syncthreads();
+    const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    const float* zt = z + (size_t) t * R * D + d;
+    float zr[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) zr[r] = r < R ? zt[(size_t) r * D] : 0.0f;
+    float* ot = o + (size_t) t * ld_t + d;
+    for (int hh = 0; hh < H; ++hh) {
+        float a = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r)
+            if (r < R) a = fmaf(vs[hh * R + r], zr[r], a);
+        ot[(size_t) hh * ld_h] += a;
+    }
+}
+
 __global__ void sigmoid_mul_kernel(float* __restrict__ x, const float* __restrict__ gate, size_t n) {
     pdl_wait();
     pdl_trigger();
@@ -6185,6 +6237,19 @@ void vha_mix(float* o, const float* m, int T, int H, int D, size_t ld_t, size_t 
         return;
     }
     pdl_launch(vha_mix_kernel, dim3((unsigned) cdiv(D, kVhaCols), (unsigned) T), 256, 0, s, o, m, H, D, ld_t, ld_h);
+}
+void vha_tp_z(const float* o, const float* u, int T, int H, int R, int D, size_t ld_t, size_t ld_h, float* z,
+              cudaStream_t s) {
+    if (T <= 0 || H > 64 || R > 16) {
+        if (H > 64 || R > 16) std::fprintf(stderr, "ds4 vha_tp_z: %d heads, rank %d (64 / 16 at most)\n", H, R);
+        return;
+    }
+    pdl_launch(vha_tp_z_kernel, dim3((unsigned) cdiv(D, 256), (unsigned) T), 256, 0, s, o, u, H, R, D, ld_t, ld_h, z);
+}
+void vha_tp_add(float* o, const float* v, const float* z, int T, int H, int R, int D, size_t ld_t, size_t ld_h,
+                cudaStream_t s) {
+    if (T <= 0 || H > 64 || R > 16) return;
+    pdl_launch(vha_tp_add_kernel, dim3((unsigned) cdiv(D, 256), (unsigned) T), 256, 0, s, o, v, z, H, R, D, ld_t, ld_h);
 }
 void sigmoid_mul(float* x, const float* gate, size_t n, cudaStream_t s) {
     if (n > 0) pdl_launch(sigmoid_mul_kernel, ernie_blocks(n), 256, 0, s, x, gate, n);

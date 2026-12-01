@@ -776,6 +776,11 @@ struct Dev {
           *e_ones = nullptr, *freqs_mla = nullptr, *e_cpu = nullptr, *e_ixq = nullptr, *e_ixk = nullptr,
           *e_ixw = nullptr;
     int *e_ridx = nullptr, *e_sel = nullptr, *e_nsel = nullptr, *e_ixn = nullptr;   // (e_sel: kErnieSel a row)
+    // (local, ERNIE TP: the head's stream mix and multimax on each device of the head's group; a member's picks on the
+    //  host - member 0 uses the Impl's h_idx / h_w)
+    float *e_hfn = nullptr, *e_hsc = nullptr, *e_hba = nullptr, *e_mmr = nullptr, *e_mmt = nullptr;
+    int* e_hidx = nullptr;
+    float* e_hw = nullptr;
 };
 
 // the chunked prompt path's buffers on a device: a chunk of C tokens through a layer at once (the attention in slabs of
@@ -1084,7 +1089,9 @@ struct Layer {
     bool mla = false;                           // an MLA layer (mla_layer_ids); ratio 0 for the V4.1 code
     x3::Mat o_gate;                             // the output gate's projection of qr (sigmoid, on wo_a's output / the heads')
     float* vha_m = nullptr;                     // VHA's mix I + V U^T over the heads, [H][H] (row h: what head h gathers)
-    float* c_ape = nullptr;                     // the compressor's ape [ratio][hd]
+    // (local, ERNIE TP: a member's rows of U and V [its heads][r] - z = U^T o summed over the group, o += V z)
+    float *vha_u = nullptr, *vha_v = nullptr;
+    float* c_ape = nullptr;                    // the compressor's ape [ratio][hd]
     GateW gate_w1;                              // the second router
     float* e_scale = nullptr;                   // each routed expert's learned factor [n_exp]
     x3::Mat fc1, fc2, dw1, dw2, dw3;            // the latent MoE's projections; the dense layer's gate / down / up
@@ -3139,6 +3146,69 @@ struct Model::Impl {
         m.ld = k;
         return true;
     }
+    // (local, ERNIE TP) an FP8 matrix's part as a matrix of its own: its output rows [r0, r0 + rn) and its inputs
+    // [c0, c0 + cn) (rn / cn < 0: all of them), each start on a 128-block of the scales
+    bool mat_f8_part(Dev& d, const std::string& pre, x3::Mat& m, std::string& err, size_t* acct, int r0, int rn, int c0,
+                     int cn) {
+        const Tensor* t = pk.get(pre + ".weight");
+        const Tensor* ts = pk.get(pre + ".weight_scale_inv");
+        if (t == nullptr || t->dtype != "F8_E4M3" || t->shape.size() != 2 || ts == nullptr || ts->dtype != "F32" ||
+            ts->shape.size() != 2) {
+            err = pre + ": an FP8 matrix with its F32 block scales expected for a tensor-parallel part";
+            return false;
+        }
+        const int n = (int) t->shape[0], k = (int) t->shape[1], skw = (int) ts->shape[1];
+        if (rn < 0) r0 = 0, rn = n;
+        if (cn < 0) c0 = 0, cn = k;
+        if (r0 % 128 != 0 || c0 % 128 != 0 || r0 + rn > n || c0 + cn > k || cn % 16 != 0 || rn <= 0 || cn <= 0 ||
+            skw != (k + 127) / 128 || (int) ts->shape[0] != (n + 127) / 128) {
+            err = pre + ": FP8 [" + std::to_string(n) + "][" + std::to_string(k) + "] part rows " + std::to_string(r0) +
+                  "+" + std::to_string(rn) + " cols " + std::to_string(c0) + "+" + std::to_string(cn) + " not covered";
+            return false;
+        }
+        std::vector<uint8_t> w(t->bytes), sc(ts->bytes);
+        if (!pk.read(*t, w.data()) || !pk.read(*ts, sc.data())) {
+            err = pre + ": read failed";
+            return false;
+        }
+        const int srn = (rn + 127) / 128, scn = (cn + 127) / 128;
+        std::vector<uint8_t> pw((size_t) rn * cn);
+        std::vector<float> ps((size_t) srn * scn);
+        for (int r = 0; r < rn; ++r) std::memcpy(pw.data() + (size_t) r * cn, w.data() + (size_t) (r0 + r) * k + c0, (size_t) cn);
+        const float* sf = (const float*) sc.data();
+        for (int r = 0; r < srn; ++r)
+            for (int c = 0; c < scn; ++c) ps[(size_t) r * scn + c] = sf[(size_t) (r0 / 128 + r) * skw + c0 / 128 + c];
+        uint8_t* dw = nullptr;
+        float* ds = nullptr;
+        if (!dalloc(d, dw, pw.size(), err, acct) || !dalloc(d, ds, ps.size(), err, acct)) return false;
+        cudaSetDevice(d.id);
+        CK(cudaMemcpy(dw, pw.data(), pw.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(ds, ps.data(), ps.size() * 4, cudaMemcpyHostToDevice));
+        m = x3::Mat{};
+        m.fmt = gg::kFmtF8;
+        m.raw = dw;
+        m.sc = ds;
+        m.k = cn;
+        m.n = rn;
+        m.ld = cn;
+        return true;
+    }
+    // (local, ERNIE TP) part `part` of `np` of a matrix: its outputs (out) or its inputs, an even split - an FP8 one by
+    // mat_f8_part, any other as mat() splits it; np 1: whole
+    bool mat_tp(Dev& d, const std::string& pre, x3::Mat& m, std::string& err, size_t* acct, int part, int np, bool out) {
+        if (np <= 1) return mat(d, pre, m, err, acct);
+        const Tensor* t = pk.get(pre + ".weight");
+        if (t != nullptr && t->dtype == "F8_E4M3" && t->shape.size() == 2) {
+            const int whole = (int) t->shape[out ? 0 : 1];
+            if (whole % np != 0) {
+                err = pre + ": " + std::to_string(whole) + " does not split in " + std::to_string(np);
+                return false;
+            }
+            const int w = whole / np, a = part * w;
+            return out ? mat_f8_part(d, pre, m, err, acct, a, w, 0, -1) : mat_f8_part(d, pre, m, err, acct, 0, -1, a, w);
+        }
+        return mat(d, pre, m, err, acct, part, np, out);
+    }
     // (MAYA_DS4_DENSE_REQ) the ggml type a dense matrix `pre` is re-quantized to, -1: kept as it is
     double dense_req_saved = 0, dense_req_ms = 0;
     int dense_req_n = 0, dense_req_cached = 0;
@@ -3588,10 +3658,10 @@ struct Model::Impl {
                      d0 = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ff0),
                      dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
         for (int r = 0; r < 2; ++r) {
-            const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim);
+            const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, r), g.edim());
             std::memcpy(dst + x.hlay.trellis[r], blob + l.lay.trellis[r] + (size_t) x.ff0 * gr, (size_t) x.ffn * gr);
         }
-        for (size_t row = 0; row < (size_t) g.dim; ++row)
+        for (size_t row = 0; row < (size_t) g.edim(); ++row)
             std::memcpy(dst + x.hlay.trellis[2] + row * dh, blob + l.lay.trellis[2] + row * dr + d0, dh);
     }
     void mx_half_to_blob(const Layer& l, const uint8_t* src, int m, uint8_t* blob) const {
@@ -3600,10 +3670,10 @@ struct Model::Impl {
                      d0 = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ff0),
                      dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
         for (int r = 0; r < 2; ++r) {
-            const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim);
+            const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, r), g.edim());
             std::memcpy(blob + l.lay.trellis[r] + (size_t) x.ff0 * gr, src + x.hlay.trellis[r], (size_t) x.ffn * gr);
         }
-        for (size_t row = 0; row < (size_t) g.dim; ++row)
+        for (size_t row = 0; row < (size_t) g.edim(); ++row)
             std::memcpy(blob + l.lay.trellis[2] + row * dr + d0, src + x.hlay.trellis[2] + row * dh, dh);
     }
     // expert e -> member m's part (l the group's first member), as mx_blob_to_half cuts it: from its RAM-tier copy or
@@ -3629,7 +3699,7 @@ struct Model::Impl {
             if (!pk.read_at(l.mxf(e, 2), l.mxo(e, 2), mx_part_bytes(l, 2),
                             dst + l.lay.trellis[2]))
                 return false;
-            for (size_t row = 0; row < (size_t) g.dim; ++row)
+            for (size_t row = 0; row < (size_t) g.edim(); ++row)
                 std::memmove(dst + x.hlay.trellis[2] + row * dh, dst + l.lay.trellis[2] + row * dr + d0, dh);
             return true;
         }
@@ -3652,7 +3722,7 @@ struct Model::Impl {
         const size_t dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
                      d0 = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ff0),
                      dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
-        const int nr = g.dim / NH;
+        const int nr = g.edim() / NH;
         for (int X = 0; X < NH; ++X) {
             const uint8_t* p = mx_part_ptr(l, e, 2, X) + d0;
             uint8_t* q = dst + (size_t) X * (size_t) nr * dh;
@@ -4629,7 +4699,7 @@ struct Model::Impl {
                     split128(g.ff, l.nm, m, x.ff0, x.ffn, l.il % l.nm);   // (rot: the odd blocks go round the members)
                 size_t off = 0;
                 for (int r = 0; r < 3; ++r) {
-                    const int k = r < 2 ? g.dim : x.ffn, n = r < 2 ? x.ffn : g.dim;
+                    const int k = r < 2 ? g.edim() : x.ffn, n = r < 2 ? x.ffn : g.edim();
                     x.hlay.k2[r] = l.lay.k2[r];
                     x.hlay.gg_type[r] = l.lay.gg_type[r];
                     x.hlay.trellis[r] = off;
@@ -4794,6 +4864,8 @@ struct Model::Impl {
             G.ar.nm = (int) G.mem.size();
             G.ar.slots = 4;
             G.ar.stride = (size_t) kWin * g.dim;
+            if (g.ernie)   // (local, ERNIE TP: VHA's z rows, r of a head's width a row, go through it too)
+                G.ar.stride = std::max(G.ar.stride, (size_t) kWin * g.vha_r * std::max(g.hd, g.m_v));
             if (G.ar.nm > 1 && (!gmap(G, G.ar.data, (size_t) G.ar.nm * G.ar.slots * G.ar.stride, err) ||
                                 !gmap(G, G.ar.flags, (size_t) G.ar.nm * G.ar.slots * 32, err)))
                 return false;
@@ -4982,6 +5054,9 @@ struct Model::Impl {
             !halloc(h_emb, (size_t) std::max(kWin, chunk) * g.dim, err) ||
             !halloc(h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
             return false;
+        if (g.ernie)   // (local, ERNIE TP: each device's own picks on the host)
+            for (Dev& dv : devs)
+                if (!halloc(dv.e_hidx, (size_t) kWin * hpk, err) || !halloc(dv.e_hw, (size_t) kWin * hpk, err)) return false;
         if (pk.eg_layers > 0) {
             // the Engram rows' reader: threads enough to keep an SSD's queue busy (reads from the page cache need few);
             // the row cache a small share of the RAM free (DS4_ENGRAM_CACHE_MB: its size, 0 off; DS4_ENGRAM_THREADS)
@@ -5149,7 +5224,7 @@ struct Model::Impl {
             for (const os::Core& c : n) cores.back().push_back(c.cpus[0]);
         }
         NH = file_experts ? 1 : (int) std::min<size_t>(2, cores.size());
-        if (NH > 1 && ((g.ff / NH) % 128 != 0 || (g.dim / NH) % 128 != 0)) NH = 1;
+        if (NH > 1 && ((g.ff / NH) % 128 != 0 || (g.edim() / NH) % 128 != 0)) NH = 1;
         if (!pk.gguf) make_pools();   // (a GGUF's after its experts: copy_experts decides NH)
         for (const Layer& l : L) lane_nm = std::max(lane_nm, l.nm);   // (a group's members: an expert's parts)
         {
@@ -5631,8 +5706,11 @@ struct Model::Impl {
             put(c.bm, (size_t) c.AIM * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
             if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
             if (g.ernie) {
-                const size_t MH = (size_t) g.m_heads, MR = (size_t) (g.m_kv_lora + g.m_rope);
-                put(c.e_qa, A * MH * MR), put(c.e_ov, A * MH * g.m_v);
+                // (local, ERNIE TP: a member's MLA heads only - its slab is as many more rows as its q is narrower;
+                //  e_gate whole: the second router's logits, chunk_moe's check)
+                const size_t MH = (size_t) g.m_heads, MR = (size_t) (g.m_kv_lora + g.m_rope),
+                             MHm = std::max<size_t>(1, MH * HQ / ((size_t) g.heads * HD));
+                put(c.e_qa, A * MHm * MR), put(c.e_ov, A * MHm * g.m_v);
                 put(c.e_gate, ernie_gate_rows(A));
                 put(c.e_ixq, A * g.ix_heads * g.ix_hd), put(c.e_ixw, A * 64), put(c.e_sel, A * kErnieSel);
                 put(c.e_nsel, A), put(c.e_ixn, A);
@@ -5739,6 +5817,8 @@ struct Model::Impl {
         for (const auto& b : tp_auto)   // (#766: the widest part of any layer a group this wide)
             if ((int) b.size() == nm && nm > 1)
                 for (int v : b) FF = std::max(FF, tp_auto_unit * v);
+        // (local, ERNIE TP: sg / su / sh16 take the whole shared expert and the latent rows on every member)
+        if (g.ernie) FF = std::max(FF, std::max(g.ff, g.edim()));
         c.HQ = HQ, c.OG = OG, c.FF = FF;
         // The attention slab (its q in millions of values: the rows of q, the sparse attention and the output
         // projections at a time) and the dense weights' FP16 scratch (MB): 8 / 16, or on a device with much memory
@@ -6228,7 +6308,7 @@ struct Model::Impl {
                     const size_t gr = mx_row_b(l, r);
                     ok = ok && copy_rows(r, dst + x.hlay.trellis[r], gr, x.ff0, x.ffn, 0, gr);
                 }
-                ok = ok && copy_rows(2, dst + x.hlay.trellis[2], dh, 0, g.dim, d0, dh);
+                ok = ok && copy_rows(2, dst + x.hlay.trellis[2], dh, 0, g.edim(), d0, dh);
             }
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
@@ -6477,7 +6557,7 @@ struct Model::Impl {
                     }
                 }
                 ok = ok && cp(dst + x.hlay.trellis[2], si,
-                              (size_t) g.dim * gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn));
+                              (size_t) g.edim() * gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn));
             }
         } else if (l.lay.fmt == gg::kFmtMXFP4 && l.nm > 1 && si != nullptr)
             ok = cp(dst, si, unit(member(l, mi)));
@@ -6593,10 +6673,10 @@ struct Model::Impl {
     // row, is DMA'd out of it row by row - flow_copy); alone (nm 1) every matrix whole.  (An even split's members:
     // ff0 = m n_ff / nm, ffn = n_ff / nm, as before; DS4_TP_GGUF_UNEVEN's: their own whole blocks)
     size_t mx_read_off(const Layer& l, int m, int r) const {
-        return r < 2 && l.nm > 1 ? (size_t) member(l, m).ff0 * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim) : 0;
+        return r < 2 && l.nm > 1 ? (size_t) member(l, m).ff0 * gg::type_row_bytes(gg::expert_type(l.lay, r), g.edim()) : 0;
     }
     size_t mx_read_len(const Layer& l, int m, int r) const {
-        return r < 2 && l.nm > 1 ? (size_t) member(l, m).ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+        return r < 2 && l.nm > 1 ? (size_t) member(l, m).ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.edim())
                                  : mx_part_bytes(l, r);
     }
     // (DS4_FLOW_HELPER_CHECK) item it's parts as copied out of the helper's pool against the same ranges read from the
@@ -6617,8 +6697,8 @@ struct Model::Impl {
             if (r == 2 && it.dpart) {   // (DS4_FLOW_DOWN_PART: staging holds the member's columns, compacted)
                 size_t dr = 0, d0 = 0, dh = 0;
                 down_cut(l, it.mi, dr, d0, dh);
-                compact_rows(f.data(), (size_t) g.dim, dr, d0, dh);
-                nc = (size_t) g.dim * dh;
+                compact_rows(f.data(), (size_t) g.edim(), dr, d0, dh);
+                nc = (size_t) g.edim() * dh;
             }
             if (std::memcmp(f.data(), it.src[r], nc) != 0) {
                 err = "DS4_FLOW_HELPER_CHECK: layer " + std::to_string(l.il) + " expert " + std::to_string(it.e) +
@@ -6701,13 +6781,13 @@ struct Model::Impl {
             const size_t dr = gg::type_row_bytes(t2, g.ff), dh = gg::type_row_bytes(t2, x.ffn),
                          d0 = gg::type_row_bytes(t2, x.ff0);
             if (dpart)   // (DS4_FLOW_DOWN_PART: staging holds the member's columns already, compacted: one run)
-                return cudaMemcpyAsync(dst + lay.trellis[2], src[2], (size_t) g.dim * dh, cudaMemcpyHostToDevice, s) ==
+                return cudaMemcpyAsync(dst + lay.trellis[2], src[2], (size_t) g.edim() * dh, cudaMemcpyHostToDevice, s) ==
                        cudaSuccess;
             if (down == nullptr)
-                return cudaMemcpy2DAsync(dst + lay.trellis[2], dh, src[2] + d0, dr, dh, (size_t) g.dim,
+                return cudaMemcpy2DAsync(dst + lay.trellis[2], dh, src[2] + d0, dr, dh, (size_t) g.edim(),
                                          cudaMemcpyHostToDevice, s) == cudaSuccess;
-            if (cudaMemcpyAsync(down, src[2], (size_t) g.dim * dr, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
-            gather_cols(down, dr, d0, dh, g.dim, dst + lay.trellis[2], s);
+            if (cudaMemcpyAsync(down, src[2], (size_t) g.edim() * dr, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+            gather_cols(down, dr, d0, dh, g.edim(), dst + lay.trellis[2], s);
             return cudaGetLastError() == cudaSuccess;
         }
         return cudaMemcpyAsync(dst + lay.trellis[2], src[2], mx_part_bytes(l, 2), cudaMemcpyHostToDevice, s) == cudaSuccess;
@@ -6982,7 +7062,7 @@ struct Model::Impl {
                         j.mem = store->mat_of(it.sto, r) + mx_read_off(l, it.mi, r);
                         if (r == 2 && it.dpart) {   // (DS4_FLOW_DOWN_PART: the member's columns, where copied)
                             down_cut(l, it.mi, j.cpitch, j.coff, j.clen);
-                            j.crows = (size_t) g.dim;
+                            j.crows = (size_t) g.edim();
                         }
                         it.src[r] = sb;   // (a copy lands where it is put: no read's lead)
                         sb += flow_region(r);
@@ -7021,7 +7101,7 @@ struct Model::Impl {
                         j.ddev = helper_id;
                         if (r == 2 && it.dpart) {   // (DS4_FLOW_DOWN_PART: the member's columns, where copied)
                             down_cut(l, it.mi, j.cpitch, j.coff, j.clen);
-                            j.crows = (size_t) g.dim;
+                            j.crows = (size_t) g.edim();
                         }
                         j.dcopy = flow_helper_fail == "copy" && flow_fail_armed.exchange(false)
                                       ? &Model::Impl::helper_copy_fail
@@ -7050,7 +7130,7 @@ struct Model::Impl {
                     j.keep = it.keep != nullptr ? it.keep + l.lay.trellis[r] : nullptr;
                     if (r == 2 && it.dpart) {   // (DS4_FLOW_DOWN_PART: the member's columns, where the read left them)
                         down_cut(l, it.mi, j.cpitch, j.coff, j.clen);
-                        j.crows = (size_t) g.dim;
+                        j.crows = (size_t) g.edim();
                     }
                     sb += flow_region(r);
                 }
@@ -7295,9 +7375,9 @@ struct Model::Impl {
                 if (!layer_state(d, l, err, acct)) return false;    //  disk; their state buffers - every loop over the
                 continue;                                           //  layers (reset, undo, checkpoints) touches them)
             }
-            if (g.ernie) {   // (ERNIE-5.5: its own tensors, one GPU a layer)
-                if (l0.nm > 1) {
-                    err = "ERNIE-5.5: tensor parallel is not covered yet (one GPU a layer: --tp 1)";
+            if (g.ernie) {   // (ERNIE-5.5: its own tensors; local: a TP group's member its heads' share, the rest whole)
+                if (l0.nm > 1 && head_members(l0.nm) != l0.nm) {
+                    err = "ERNIE-5.5: tensor parallel needs every member to take heads (--tp 2, 4 or 8)";
                     return false;
                 }
                 if (!load_layer_ernie(d, l, err, acct) || !layer_state(d, l, err, acct)) return false;
@@ -18799,10 +18879,13 @@ struct Model::Impl {
         // AR2 only by its default (DS4_AR2 unset: on for NVIDIA since v1.1.55) does not keep a pair off the peer path
         // a DS4_HIP_PEER_AR request asks for: before v1.1.55 such a pair was eligible, and "auto" compares AR2 as well
         const bool ar2_implicit = ds4_env("DS4_AR2") == nullptr;
+        // (local, DS4_PEER_AR_FLOW=1: a flow loader's pair too - ERNIE's experts stream from RAM the files were copied
+        //  into, its TP pair's all-reduces (the attention, VHA, the latent sums) went through the host before)
+        static const bool flow_ok = [] { const char* e = std::getenv("DS4_PEER_AR_FLOW"); return e != nullptr && std::atoi(e) != 0; }();
         bool eligible = false;
         for (const Group& G : groups)
             eligible = eligible || (G.mem.size() == 2 && G.arb.nm == 2 && (G.arb.ar2 == 0 || ar2_implicit) &&
-                !chunks[(size_t) G.mem[0]]->flow && !chunks[(size_t) G.mem[1]]->flow);
+                (flow_ok || (!chunks[(size_t) G.mem[0]]->flow && !chunks[(size_t) G.mem[1]]->flow)));
         if (!eligible) return true; // no allocations, queries or timing for single-GPU/other group shapes
         // (opt-in until a two-GPU AMD PC we can run has measured it: unset = 0, the existing transport)
         const char* opt = ds4_env("DS4_HIP_PEER_AR");
@@ -18833,7 +18916,7 @@ struct Model::Impl {
         for (Group& G : groups) {
             if (G.mem.size() != 2 || G.arb.nm != 2) continue;
             // Keep upstream's opt-in AR2 and the flow loader on their existing transports.
-            if ((G.arb.ar2 != 0 && !ar2_implicit) || chunks[(size_t) G.mem[0]]->flow || chunks[(size_t) G.mem[1]]->flow) {
+            if ((G.arb.ar2 != 0 && !ar2_implicit) || (!flow_ok && (chunks[(size_t) G.mem[0]]->flow || chunks[(size_t) G.mem[1]]->flow))) {
                 std::fprintf(stderr, "ds4: peer prefill all-reduce not selected for AR2/flow group\n");
                 continue;
             }
@@ -19086,9 +19169,28 @@ struct Model::Impl {
         hc_mix_scale(c.h, hcd, n_mix, T, -g.eps, c.mix, d.st);   // (ERNIE's RMS: the epsilon outside the root)
         return true;
     }
-    bool chunk_hca(Layer& l, Dev& d, Chunk& c, int64_t p0, int T, const WinPlan& wp, bool snap, std::string& err) {
+    // (local, ERNIE TP) VHA over a slab's na rows on L0's group: alone the whole mix; a member's heads o += V z, z = U^T o
+    // summed over the group through the chunk's all-reduce, in pieces of rows its stride holds (z: c.e_qa, free here)
+    void chunk_vha(Layer& L0, Layer& l, int mi, Dev& d, Chunk& c, float* o, int na, int H, int HD, size_t ld_t,
+                   size_t ld_h, cudaStream_t s) {
+        if (L0.nm <= 1) {
+            vha_mix(o, l.vha_m, na, H, HD, ld_t, ld_h, s);
+            return;
+        }
+        const ArGroup& ab = groups[(size_t) L0.grp].arb;
+        const int R = g.vha_r, per = std::max(1, (int) std::min<size_t>((size_t) na, ab.stride / ((size_t) R * HD)));
+        for (int r0 = 0; r0 < na; r0 += per) {
+            const int n = std::min(per, na - r0);
+            float* ot = o + (size_t) r0 * ld_t;
+            vha_tp_z(ot, l.vha_u, n, H, R, HD, ld_t, ld_h, c.e_qa, s);
+            chunk_allreduce_on(d, c, ab, mi, c.e_qa, n * R * HD, s, c.ar_aux);
+            vha_tp_add(ot, l.vha_v, c.e_qa, n, H, R, HD, ld_t, ld_h, s);
+        }
+    }
+    bool chunk_hca(Layer& L0, int mi, Dev& d, Chunk& c, int64_t p0, int T, const WinPlan& wp, bool snap, std::string& err) {
+        Layer& l = member(L0, mi);
         cudaStream_t s = d.st;
-        const int D = g.dim, HD = g.hd, NH = g.heads, HQ = NH * HD, OG = g.o_groups, GR = OG * g.o_lora;
+        const int D = g.dim, HD = g.hd, NH = l.ahn, HQ = NH * HD, OG = l.ogn, GR = OG * g.o_lora;
         const float* freqs = d.freqs_comp;
         if (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
             !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err) ||
@@ -19181,7 +19283,7 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             finish(c.o, na * NH, HD, HD, fo, s);
-            vha_mix(c.o, l.vha_m, na, NH, HD, (size_t) HQ, (size_t) HD, s);
+            chunk_vha(L0, l, mi, d, c, c.o, na, NH, HD, (size_t) HQ, (size_t) HD, s);
             x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi)
@@ -19193,9 +19295,10 @@ struct Model::Impl {
         }
         return true;
     }
-    bool chunk_mla(Layer& l, Dev& d, Chunk& c, int64_t p0, int T, std::string& err) {
+    bool chunk_mla(Layer& L0, int mi, Dev& d, Chunk& c, int64_t p0, int T, std::string& err) {
+        Layer& l = member(L0, mi);
         cudaStream_t s = d.st;
-        const int D = g.dim, MH = g.m_heads, KL = g.m_kv_lora, R = g.m_rope, NP = g.m_nope, V = g.m_v, QK = NP + R,
+        const int D = g.dim, MH = ernie_hn(l), KL = g.m_kv_lora, R = g.m_rope, NP = g.m_nope, V = g.m_v, QK = NP + R,
                   MR = KL + R, IH = g.ix_heads, IHD = g.ix_hd;
         if (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.m_q_lora, 0.0f, err) ||
             !gemm(d, c, l.wkv, c.x16, D, T, c.e_kva, MR, 0.0f, err) ||
@@ -19262,7 +19365,7 @@ struct Model::Impl {
                 }
             }
             mla_vup(c.o, l.m_wuv, na, MH, KL, V, c.e_ov, s);
-            vha_mix(c.e_ov, l.vha_m, na, MH, V, (size_t) MH * V, (size_t) V, s);
+            chunk_vha(L0, l, mi, d, c, c.e_ov, na, MH, V, (size_t) MH * V, (size_t) V, s);   // (c.e_qa read: free)
             sigmoid_mul(c.e_ov, c.e_gate, (size_t) na * MH * V, s);
             x3::rows_f16(c.e_ov, MH * V, nullptr, na, MH * V, c.o16, s);
             if (!gemm(d, c, l.wo_b, c.o16, MH * V, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
@@ -19283,10 +19386,13 @@ struct Model::Impl {
         }
         return true;
     }
-    bool chunk_moe(Layer& L0, Dev& d, Chunk& c, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err) {
-        Layer& l = L0;
+    // (local, ERNIE TP: as L0's member mi - the shared expert, routers, fc1, latent_norm and fc2 whole on every member,
+    //  each its FFN part of every routed expert; the latent sums added over the group before latent_norm)
+    bool chunk_moe(Layer& L0, int mi, Dev& d, Chunk& c, int64_t p0, int T, const WinPlan& wp, Streamer& S,
+                   std::string& err) {
+        Layer& l = member(L0, mi);
         cudaStream_t s = d.st;
-        const int D = g.dim, E = g.edim(), FF = c.FF, K = l.k_exp, KK = l.k_exp / 2, T2 = 2 * T;
+        const int D = g.dim, E = g.edim(), FF = g.ff, K = l.k_exp, KK = l.k_exp / 2, T2 = 2 * T;
         // the shared expert (into e_sh), the routers, the latent rows - all from the FFN's input rows
         if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
             return false;
@@ -19324,7 +19430,7 @@ struct Model::Impl {
             err = "invalid prefill routing bounds for statistics";
             return false;
         }
-        {   // the profile (the CPU lane's experts: by the plan's order)
+        if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
             for (int e = 0; e < l.n_exp; ++e) {
                 const int v = L0.vs_pin[e];
@@ -19339,7 +19445,7 @@ struct Model::Impl {
             }
         }
         if (c.flow) {
-            if (!flow_layer(d, c, L0, 0, wp.k, T2, b, err)) return false;
+            if (!flow_layer(d, c, L0, mi, wp.k, T2, b, err)) return false;
         } else {
             const int di = l.dev, P = Chunk::kParts;
             if (S.skips(wp.k)) {
@@ -19370,6 +19476,7 @@ struct Model::Impl {
         }
         // the two rows of each token summed, latent_norm, fc2, + the shared expert
         ernie_pair_sum(c.acc, E, T, c.sg, s);
+        if (L0.nm > 1) chunk_allreduce_on(d, c, groups[(size_t) L0.grp].arb, mi, c.sg, T * E, s, c.ar_aux);   // (local)
         Finish fl;
         fl.w = l.lat_norm;
         fl.eps = g.eps;
@@ -19379,15 +19486,17 @@ struct Model::Impl {
         add_rows(c.acc, c.e_sh, (size_t) T * D, s);
         return true;
     }
-    bool layer_chunk_ernie(Layer& L0, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err, bool kv_only) {
-        Layer& l = L0;
+    // (local, ERNIE TP: as L0's member mi - the attention's output summed over the group before hc_post)
+    bool layer_chunk_ernie(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
+                           bool kv_only) {
+        Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         Chunk& c = *chunks[(size_t) l.dev];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
-        if (kv_only || L0.nm > 1 || l.eg >= 0 || l.mtp) {
-            err = "ERNIE-5.5: a prompt's skip, a tensor-parallel layer or a draft block on the chunk path is not covered";
+        if (kv_only || l.eg >= 0 || l.mtp) {
+            err = "ERNIE-5.5: a prompt's skip or a draft block on the chunk path is not covered";
             return false;
         }
         prof_mark(d, 0);
@@ -19396,7 +19505,8 @@ struct Model::Impl {
         hc_pre_norm(c.h, c.a_pre, l.attn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
         const bool snap = wp.snap_n > 0;
-        if (!(l.mla ? chunk_mla(l, d, c, p0, T, err) : chunk_hca(l, d, c, p0, T, wp, snap, err))) return false;
+        if (!(l.mla ? chunk_mla(L0, mi, d, c, p0, T, err) : chunk_hca(L0, mi, d, c, p0, T, wp, snap, err))) return false;
+        if (L0.nm > 1) chunk_allreduce(d, c, groups[(size_t) L0.grp].arb, mi, T * D, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         prof_mark(d, 1);
         kick(s);
@@ -19404,7 +19514,7 @@ struct Model::Impl {
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
         hc_pre_norm(c.h, c.f_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
-        if (!(l.n_exp == 0 ? chunk_dense(l, d, c, T, err) : chunk_moe(L0, d, c, p0, T, wp, S, err))) return false;
+        if (!(l.n_exp == 0 ? chunk_dense(l, d, c, T, err) : chunk_moe(L0, mi, d, c, p0, T, wp, S, err))) return false;
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
         prof_mark(d, 3);
         kick(s);
@@ -19413,7 +19523,7 @@ struct Model::Impl {
 
     bool layer_chunk(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
                      bool kv_only = false) {
-        if (g.ernie) return layer_chunk_ernie(L0, p0, T, wp, S, err, kv_only);
+        if (g.ernie) return layer_chunk_ernie(L0, mi, p0, T, wp, S, err, kv_only);
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         Chunk& c = *chunks[(size_t) l.dev];
@@ -23786,8 +23896,26 @@ struct Model::Impl {
         CK(cudaMemcpy(m, M.data(), M.size() * 4, cudaMemcpyHostToDevice));
         return true;
     }
-    // an MLA layer's kv_b ([H][nope + v][kvl] FP8 with its block scales) as its two halves in BF16
-    bool mla_kvb(Dev& d, const std::string& pre, Layer& l, std::string& err, size_t* acct) {
+    // (local, ERNIE TP) a member's heads [h0, h0 + hn) of an ERNIE layer (H of them in all), its rows of VHA's U and V
+    int ernie_h0(const Layer& l) const { return (l.mla ? g.m_heads : g.heads) * l.ah0 / g.heads; }
+    int ernie_hn(const Layer& l) const { return (l.mla ? g.m_heads : g.heads) * l.ahn / g.heads; }
+    bool vha_load_part(Dev& d, const std::string& A, int H, int h0, int hn, Layer& l, std::string& err, size_t* acct) {
+        std::vector<float> U, V;
+        if (!host_f32(A + "vha_postmix_U", U, err) || !host_f32(A + "vha_postmix_V", V, err)) return false;
+        const int r = g.vha_r;
+        if ((int) U.size() != H * r || (int) V.size() != H * r || r > 16 || h0 + hn > H) {
+            err = A + "vha_postmix: [" + std::to_string(U.size()) + "] values, [" + std::to_string(H) + "][" +
+                  std::to_string(r) + "] (r 16 at most) expected";
+            return false;
+        }
+        if (!dalloc(d, l.vha_u, (size_t) hn * r, err, acct) || !dalloc(d, l.vha_v, (size_t) hn * r, err, acct)) return false;
+        CK(cudaMemcpy(l.vha_u, U.data() + (size_t) h0 * r, (size_t) hn * r * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(l.vha_v, V.data() + (size_t) h0 * r, (size_t) hn * r * 4, cudaMemcpyHostToDevice));
+        return true;
+    }
+    // an MLA layer's kv_b ([H][nope + v][kvl] FP8 with its block scales) as its two halves in BF16 (local: the heads
+    // [h0, h0 + hn) of it, a TP member's)
+    bool mla_kvb(Dev& d, const std::string& pre, Layer& l, std::string& err, size_t* acct, int h0 = 0, int hn = -1) {
         const Tensor* t = pk.get(pre + ".weight");
         const Tensor* ts = pk.get(pre + ".weight_scale_inv");
         const int H = g.m_heads, NP = g.m_nope, V = g.m_v, KL = g.m_kv_lora;
@@ -23803,14 +23931,15 @@ struct Model::Impl {
             return false;
         }
         const int sk = (KL + 127) / 128;
-        std::vector<uint16_t> uk((size_t) H * NP * KL), uv((size_t) H * V * KL);
-        for (int h = 0; h < H; ++h)
+        if (hn < 0) h0 = 0, hn = H;
+        std::vector<uint16_t> uk((size_t) hn * NP * KL), uv((size_t) hn * V * KL);
+        for (int hh = 0; hh < hn; ++hh)
             for (int i = 0; i < NP + V; ++i) {
-                const size_t row = (size_t) h * (NP + V) + i;
+                const size_t row = (size_t) (h0 + hh) * (NP + V) + i;
                 for (int c = 0; c < KL; ++c) {
                     const float v = e4m3_host(w[row * KL + c]) * sc[(row / 128) * sk + c / 128];
-                    if (i < NP) uk[((size_t) h * NP + i) * KL + c] = f32_to_bf16(v);
-                    else uv[((size_t) h * V + (i - NP)) * KL + c] = f32_to_bf16(v);
+                    if (i < NP) uk[((size_t) hh * NP + i) * KL + c] = f32_to_bf16(v);
+                    else uv[((size_t) hh * V + (i - NP)) * KL + c] = f32_to_bf16(v);
                 }
             }
         if (!dalloc(d, l.m_wuk, uk.size(), err, acct) || !dalloc(d, l.m_wuv, uv.size(), err, acct)) return false;
@@ -23822,9 +23951,14 @@ struct Model::Impl {
         const std::string& P = l.name;
         const std::string A = P + "attn.";
         const int H = l.mla ? g.m_heads : g.heads;
-        const bool ok = mat(d, A + "wq_a", l.wq_a, err, acct) && mat(d, A + "wq_b", l.wq_b, err, acct) &&
-                        mat(d, A + "wkv", l.wkv, err, acct) && mat(d, A + "wo_b", l.wo_b, err, acct) &&
-                        mat(d, A + "gate_proj", l.o_gate, err, acct) &&
+        // (local, ERNIE TP: a member's heads - wq_b's and the gate's rows, wo_b's inputs, the sinks, kv_b's heads, wo_a's
+        //  groups, VHA's rows of U / V; the rest whole on every member)
+        const bool tp = l.nm > 1;
+        const int na = tp ? g.heads / std::max(1, l.ahn) : 1, ha = tp ? l.ah0 / std::max(1, l.ahn) : 0;
+        const int h0 = ernie_h0(l), hn = ernie_hn(l);
+        const bool ok = mat(d, A + "wq_a", l.wq_a, err, acct) && mat_tp(d, A + "wq_b", l.wq_b, err, acct, ha, na, true) &&
+                        mat(d, A + "wkv", l.wkv, err, acct) && mat_tp(d, A + "wo_b", l.wo_b, err, acct, ha, na, false) &&
+                        mat_tp(d, A + "gate_proj", l.o_gate, err, acct, ha, na, true) &&
                         f32(d, A + "q_norm.weight", l.q_norm, err, acct, (size_t) (l.mla ? g.m_q_lora : g.q_lora)) &&
                         f32(d, A + "kv_norm.weight", l.kv_norm, err, acct, (size_t) (l.mla ? g.m_kv_lora : g.hd)) &&
                         f32(d, A + "attn_sink", l.sink, err, acct, (size_t) H) &&
@@ -23836,15 +23970,16 @@ struct Model::Impl {
                         f32(d, P + "hc_ffn_fn", l.hcf_fn, err, acct, (size_t) (2 + g.hc) * g.hc * g.hc * g.dim) &&
                         f32(d, P + "hc_ffn_scale", l.hcf_scale, err, acct, 3) &&
                         f32(d, P + "hc_ffn_base", l.hcf_base, err, acct, (size_t) (2 + g.hc) * g.hc) &&
-                        vha_load(d, A, H, l.vha_m, err, acct);
+                        (tp ? vha_load_part(d, A, H, h0, hn, l, err, acct) : vha_load(d, A, H, l.vha_m, err, acct));
         if (!ok) return false;
+        l.sink += (size_t) h0;   // (a member's heads' sinks)
         if (!l.mla) {
             if (l.ratio <= 1 || !l.kv_src) {
                 err = l.name + ": an HCA layer without its own compressor (ratio " + std::to_string(l.ratio) + ")";
                 return false;
             }
-            for (int gi = 0; gi < g.o_groups; ++gi)
-                if (!mat(d, A + "wo_a.slice." + std::to_string(gi), l.wo_a[gi], err, acct)) return false;
+            for (int gi = 0; gi < l.ogn; ++gi)
+                if (!mat(d, A + "wo_a.slice." + std::to_string(l.og0 + gi), l.wo_a[gi], err, acct)) return false;
             const std::string C = A + "compressor.";
             if (!mat(d, C + "wkv", l.c_wkv, err, acct) || !mat(d, C + "wgate", l.c_wgate, err, acct) ||
                 !f32(d, C + "norm.weight", l.c_norm, err, acct, (size_t) g.hd) ||
@@ -23854,7 +23989,7 @@ struct Model::Impl {
         } else {
             const std::string I = A + "indexer.";
             const size_t cap = (size_t) o.max_context + 64;
-            if (!mla_kvb(d, A + "kv_b", l, err, acct) || !mat(d, I + "wq_b", l.ix_wq_b, err, acct) ||
+            if (!mla_kvb(d, A + "kv_b", l, err, acct, h0, hn) || !mat(d, I + "wq_b", l.ix_wq_b, err, acct) ||
                 !mat(d, I + "wk", l.ix_wk, err, acct) || !mat(d, I + "weights_proj", l.ix_wproj, err, acct) ||
                 !f32(d, I + "k_norm.weight", l.ix_kn_w, err, acct, (size_t) g.ix_hd) ||
                 !f32(d, I + "k_norm.bias", l.ix_kn_b, err, acct, (size_t) g.ix_hd) ||
@@ -23877,27 +24012,43 @@ struct Model::Impl {
     }
     // the head's stream mix (mhc_contract) and the logits' multimax, on the head's GPU
     bool load_head_ernie(Dev& d, std::string& err, size_t* acct) {
-        return f32(d, "hc_head_fn", e_hc_head_fn, err, acct, (size_t) g.hc * g.hc * g.dim) &&
-               f32(d, "hc_head_scale", e_hc_head_scale, err, acct, 1) &&
-               f32(d, "hc_head_base", e_hc_head_base, err, acct, (size_t) g.hc) &&
-               f32(d, "multimax.ranges", e_mm_r, err, acct, 4) && f32(d, "multimax.ts", e_mm_t, err, acct, 4);
+        // (local: each device of the head's group its own copies - a TP group's members each run the mix)
+        return f32(d, "hc_head_fn", d.e_hfn, err, acct, (size_t) g.hc * g.hc * g.dim) &&
+               f32(d, "hc_head_scale", d.e_hsc, err, acct, 1) &&
+               f32(d, "hc_head_base", d.e_hba, err, acct, (size_t) g.hc) &&
+               f32(d, "multimax.ranges", d.e_mmr, err, acct, 4) && f32(d, "multimax.ts", d.e_mmt, err, acct, 4);
     }
     // the last rows' logits (head_rows_dev's for ERNIE): the head's stream mix, the norm, the head, multimax
     bool head_ernie(Dev& d, const float* h, int rows, std::string& err) {
         const int D = g.dim, H = g.hc;
-        hc_mix(h, e_hc_head_fn, H * D, H, rows, -g.eps, d.mix, d.st);
-        hc_head_pre(d.mix, e_hc_head_scale, e_hc_head_base, H, g.hc_eps, rows, d.a_pre, d.st);
+        hc_mix(h, d.e_hfn, H * D, H, rows, -g.eps, d.mix, d.st);
+        hc_head_pre(d.mix, d.e_hsc, d.e_hba, H, g.hc_eps, rows, d.a_pre, d.st);
         hc_pre_norm(h, d.a_pre, d.norm_w, D, H, rows, g.eps, d.x, d.st);
         if (!head_share(d, d.mi, d.x, rows, err)) return false;
-        multimax(d.logits, (size_t) rows * g.vocab, e_mm_r, e_mm_t, d.st);
+        if (d.mi == 0) multimax(d.logits, (size_t) rows * g.vocab, d.e_mmr, d.e_mmt, d.st);   // (the gathered logits)
         return true;
     }
 
+    // (local, ERNIE TP) VHA over a layer's group: alone the whole mix; a member's heads o += V z, z = U^T o summed over
+    // the group (its rows' r * HD values through the decode's all-reduce, z its scratch)
+    void ernie_vha(Layer& L0, Layer& l, int mi, Dev& d, float* o, int T, int H, int HD, size_t ld_t, size_t ld_h, float* z,
+                   cudaStream_t s) {
+        if (L0.nm <= 1) {
+            vha_mix(o, l.vha_m, T, H, HD, ld_t, ld_h, s);
+            return;
+        }
+        const int R = g.vha_r;
+        vha_tp_z(o, l.vha_u, T, H, R, HD, ld_t, ld_h, z, s);
+        allreduce(z, T * R * HD, groups[(size_t) L0.grp].ar, mi, ++d.ar_seq, d.xcnt, s);
+        vha_tp_add(o, l.vha_v, z, T, H, R, HD, ld_t, ld_h, s);
+    }
     // an HCA layer's attention: q (its low rank's norm, then each head's RMS and rotation), the window and compressed
     // rows through attn_core (every compressed row the position has: no indexer), VHA, wo_a's groups, the gate, wo_b
-    bool ernie_hca(Layer& l, Dev& d, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    // (local: L0's member mi - its heads and wo_a groups; ao its part of the sum)
+    bool ernie_hca(Layer& L0, int mi, Dev& d, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        Layer& l = member(L0, mi);
         cudaStream_t s = d.st;
-        const int D = g.dim, HD = g.hd, NH = g.heads, HQ = NH * HD, OG = g.o_groups, GR = OG * g.o_lora;
+        const int D = g.dim, HD = g.hd, NH = l.ahn, HQ = NH * HD, OG = l.ogn, GR = OG * g.o_lora;
         {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
@@ -23920,8 +24071,8 @@ struct Model::Impl {
         finish(d.q, T * NH, HD, HD, fr, s);
         const int nmax = (int) ((p0 + T) / l.ratio);
         if (nmax > 0) iota_rows(d.topk, T, nmax, (int) topk_stride(), s);
-        if (!attn_core(l, 0, d, p0, T, 0, wp, attn_bound(l), err)) return false;
-        vha_mix(d.o, l.vha_m, T, NH, HD, (size_t) HQ, (size_t) HD, s);
+        if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
+        ernie_vha(L0, l, mi, d, d.o, T, NH, HD, (size_t) HQ, (size_t) HD, d.e_qa, s);   // (e_qa: an MLA layer's, free)
         x3::MvJob j[16];
         const int per = HQ / OG;
         for (int gi = 0; gi < OG; ++gi)
@@ -23932,9 +24083,11 @@ struct Model::Impl {
     }
     // an MLA layer's attention: q's low rank and its norm, the gate, q (q_pe rotated) into the latent space, the cache's
     // new rows, the latent attention, the latent back out through W_uv, VHA, the gate, wo_b
-    bool ernie_mla(Layer& l, Dev& d, int64_t p0, int T, std::string& err) {
+    // (local: L0's member mi - its heads; the indexer and the cache whole on every member; ao its part of the sum)
+    bool ernie_mla(Layer& L0, int mi, Dev& d, int64_t p0, int T, std::string& err) {
+        Layer& l = member(L0, mi);
         cudaStream_t s = d.st;
-        const int D = g.dim, MH = g.m_heads, KL = g.m_kv_lora, R = g.m_rope, NP = g.m_nope, V = g.m_v, QK = NP + R,
+        const int D = g.dim, MH = ernie_hn(l), KL = g.m_kv_lora, R = g.m_rope, NP = g.m_nope, V = g.m_v, QK = NP + R,
                   MR = KL + R;
         if (!mv(d, {job(l.wq_a, d.x, d.qr, T, D, g.m_q_lora), job(l.wkv, d.x, d.e_kva, T, D, MR)}, err)) return false;
         Finish fq;
@@ -23993,7 +24146,7 @@ struct Model::Impl {
             CK(cudaStreamSynchronize(s));   // (nh: the host's array the copy reads)
         }
         mla_vup(d.e_olat, l.m_wuv, T, MH, KL, V, d.e_ov, s);
-        vha_mix(d.e_ov, l.vha_m, T, MH, V, (size_t) MH * V, (size_t) V, s);
+        ernie_vha(L0, l, mi, d, d.e_ov, T, MH, V, (size_t) MH * V, (size_t) V, d.e_qa, s);   // (e_qa: read, free now)
         sigmoid_mul(d.e_ov, d.e_gate, (size_t) T * MH * V, s);
         return mv(d, {job(l.wo_b, d.e_ov, d.ao, T, (size_t) MH * V, D)}, err);
     }
@@ -24006,24 +24159,31 @@ struct Model::Impl {
     // the latent MoE, host-routed: the routers and fc1 on the device, the picks to the host, the shared expert while the
     // host groups them, the VRAM experts' GEMVs over their gathered latent rows, the CPU lane's, their weighted sum,
     // latent_norm, fc2, + the shared expert
-    bool ernie_moe(Layer& l, Dev& d, int T, std::string& err) {
+    // (local, ERNIE TP: L0's member mi - the routers, fc1, the shared expert, latent_norm and fc2 whole on every member,
+    //  each its FFN part of the VRAM experts; the lead (mi 0) alone the CPU lane's and the helper's whole experts, the
+    //  profile and the cache's counts; the latent sums added over the group before latent_norm)
+    bool ernie_moe(Layer& L0, int mi, Dev& d, int T, std::string& err) {
+        Layer& l = member(L0, mi);
         cudaStream_t s = d.st;
-        const int D = g.dim, E = g.edim(), FF = g.ff, PK = kErniePicks;
+        const bool lead = mi == 0, tp = L0.nm > 1;
+        int* const hidx = lead ? h_idx : d.e_hidx;
+        float* const hw = lead ? h_w : d.e_hw;
+        const int D = g.dim, E = g.edim(), FF = g.ff, PK = kErniePicks, FFm = tp ? l.ffn : FF;
         gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
         gemv_f32(l.gate_w1, d.x, l.n_exp, D, T, d.e_glog1, 1024, s);
         ernie_route(d.glog, d.e_glog1, 1024, l.gate_bias, l.e_scale, l.n_exp, l.k_exp, g.norm_topk, T, d.e_ridx, d.e_rw, PK,
                     s);
         if (!mv(d, {job(l.fc1, d.x, d.e_lat, T, D, E)}, err)) return false;
-        CK(cudaMemcpyAsync(h_idx, d.e_ridx, (size_t) T * PK * 4, cudaMemcpyDeviceToHost, s));
-        CK(cudaMemcpyAsync(h_w, d.e_rw, (size_t) T * PK * 4, cudaMemcpyDeviceToHost, s));
-        CK(cudaMemcpyAsync(h_x, d.e_lat, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(hidx, d.e_ridx, (size_t) T * PK * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(hw, d.e_rw, (size_t) T * PK * 4, cudaMemcpyDeviceToHost, s));
+        if (lead) CK(cudaMemcpyAsync(h_x, d.e_lat, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaEventRecord(d.ev, s));
         if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
         situ_mul(d.sg, d.su, (size_t) T * FF, g.situ_b, g.situ_l, d.sh, s);
         if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
-        st.gpu_wait_ms += now_ms() - tw;
+        if (lead) st.gpu_wait_ms += now_ms() - tw;
         ErnieCombine cm;
         ErnieGather ga;
         uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
@@ -24033,26 +24193,28 @@ struct Model::Impl {
         std::vector<std::pair<int, float>> cpu_rows;   // slot -> (token, weight)
         std::vector<std::vector<std::pair<int, int>>> per((size_t) l.n_exp);   // expert -> (token, pick)
         // (DS4_ERNIE_RX: a decoded token's picks the helper GPU holds - its slots and weights)
-        const bool rx_on = rx_api != nullptr && !rx_dead && T == 1 && l.rx_ctx >= 0 && !l.rx_slot.empty();
+        const bool rx_on = lead && rx_api != nullptr && !rx_dead && T == 1 && L0.rx_ctx >= 0 && !L0.rx_slot.empty();
         std::vector<uint32_t> rx_sl;
         std::vector<float> rx_w;
         std::vector<int> rx_e;
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < l.k_exp; ++i) {
-                const int e = h_idx[t * PK + i];
+                const int e = hidx[t * PK + i];
                 if (e < 0 || e >= l.n_exp) {
                     err = "router picked expert " + std::to_string(e);
                     return false;
                 }
-                ++pr[e];
-                l.heat[(size_t) e] += 1.0f;
-                if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
+                if (lead) {
+                    ++pr[e];
+                    L0.heat[(size_t) e] += 1.0f;
+                    if (L0.slot[(size_t) e] < 0) L0.cpu_hits.push_back(e);
+                }
                 per[(size_t) e].push_back({t, i});
             }
         for (int e = 0; e < l.n_exp; ++e) {
             const auto& pe = per[(size_t) e];
             if (pe.empty()) continue;
-            if (l.slot[(size_t) e] >= 0) {
+            if (L0.slot[(size_t) e] >= 0) {
                 vex.push_back(e);
                 vrow0.push_back(nrows);
                 vn.push_back((int) pe.size());
@@ -24060,11 +24222,13 @@ struct Model::Impl {
                     const int t = tp.first;
                     ga.src[nrows] = t;
                     cm.row[t][cm.n[t]] = nrows;
-                    cm.w[t][cm.n[t]] = h_w[t * PK + tp.second];
+                    cm.w[t][cm.n[t]] = hw[t * PK + tp.second];
                     ++cm.n[t];
                     ++nrows;
                 }
-            } else if (rx_on && l.rx_slot[(size_t) e] >= 0 && rx_sl.size() < 16) {
+            } else if (!lead) {   // (a member: the lead computes the CPU lane's and the helper's experts whole)
+                continue;
+            } else if (rx_on && L0.rx_slot[(size_t) e] >= 0 && rx_sl.size() < 16) {
                 rx_sl.push_back((uint32_t) l.rx_slot[(size_t) e]);
                 rx_w.push_back(h_w[pe[0].second]);   // (T == 1: token 0's pick)
                 rx_e.push_back(e);
@@ -24114,22 +24278,36 @@ struct Model::Impl {
             rx_req.notify_one();
             rx_go = true;
         }
-        st.experts += (int64_t) T * l.k_exp;
-        st.cpu_experts += nslots;
+        if (lead) {
+            st.experts += (int64_t) T * l.k_exp;
+            st.cpu_experts += nslots;
+        }
         if (nrows > 0) {
             ernie_gather(d.e_lat, ga, nrows, E, d.e_xe, s);
+            // (a TP member's part of a VRAM expert: its slot's FFN rows / columns, laid out as its hlay)
+            auto vmat = [&](int e, int r) -> x3::Mat {
+                if (!tp) return L0.vm[(size_t) e][(size_t) r];
+                x3::Mat m{};
+                m.gg_type = gg::expert_type(L0.lay, r);
+                m.fmt = m.gg_type == gg::kTypeMXFP4 ? gg::kFmtMXFP4 : gg::kFmtGG;
+                m.raw = sat(L0, l, L0.slot[(size_t) e], l.hblob) + l.hlay.trellis[r];
+                m.k = r < 2 ? E : FFm;
+                m.n = r < 2 ? FFm : E;
+                return m;
+            };
             std::vector<x3::MvJob> j;
             for (size_t i = 0; i < vex.size(); ++i) {
-                const auto& vm = l.vm[(size_t) vex[i]];
-                j.push_back(job(vm[0], d.e_xe + (size_t) vrow0[i] * E, d.e_xg + (size_t) vrow0[i] * FF, vn[i], E, FF));
-                j.push_back(job(vm[1], d.e_xe + (size_t) vrow0[i] * E, d.e_xu + (size_t) vrow0[i] * FF, vn[i], E, FF));
+                j.push_back(job(vmat(vex[i], 0), d.e_xe + (size_t) vrow0[i] * E, d.e_xg + (size_t) vrow0[i] * FFm, vn[i], E,
+                                FFm));
+                j.push_back(job(vmat(vex[i], 1), d.e_xe + (size_t) vrow0[i] * E, d.e_xu + (size_t) vrow0[i] * FFm, vn[i], E,
+                                FFm));
             }
             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
-            situ_mul(d.e_xg, d.e_xu, (size_t) nrows * FF, g.situ_b, g.situ_l, d.e_xh, s);
+            situ_mul(d.e_xg, d.e_xu, (size_t) nrows * FFm, g.situ_b, g.situ_l, d.e_xh, s);
             j.clear();
             for (size_t i = 0; i < vex.size(); ++i)
-                j.push_back(job(l.vm[(size_t) vex[i]][2], d.e_xh + (size_t) vrow0[i] * FF, d.e_ed + (size_t) vrow0[i] * E,
-                                vn[i], FF, E));
+                j.push_back(job(vmat(vex[i], 2), d.e_xh + (size_t) vrow0[i] * FFm, d.e_ed + (size_t) vrow0[i] * E, vn[i],
+                                FFm, E));
             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
         }
         if (!ents.empty() || rx_go) {
@@ -24187,6 +24365,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(d.e_cpu, h_part, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
         }
         ernie_combine(d.e_ed, cm, ents.empty() && !rx_go ? nullptr : d.e_cpu, T, E, d.e_latsum, s);
+        if (tp) allreduce(d.e_latsum, T * E, groups[(size_t) L0.grp].ar, mi, ++d.ar_seq, d.xcnt, s);   // (local, TP)
         Finish fl;
         fl.w = l.lat_norm;
         fl.eps = g.eps;
@@ -24200,36 +24379,39 @@ struct Model::Impl {
         if (sync_each) CK(cudaStreamSynchronize(s));
         return true;
     }
-    // layer l for a window of T tokens from position p0
-    bool layer_ernie(Layer& l, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    // layer l for a window of T tokens from position p0 (local, ERNIE TP: as L0's member mi - the mixes, norms and the
+    // dense layers' FFN whole on every member, the attention's output summed over the group before hc_post)
+    bool layer_ernie(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
-        if (l.nm > 1 || wp.nrow > 0 || l.mtp) {
-            err = "ERNIE-5.5: a tensor-parallel layer, a multi step or a draft block is not covered yet";
+        if (wp.nrow > 0 || l.mtp) {
+            err = "ERNIE-5.5: a multi step or a draft block is not covered yet";
             return false;
         }
         // the attention: this block's pre / post / comb from the streams (the RMS's epsilon outside the root: -eps)
         hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
         hc_split(d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, d.a_pre, d.a_post, d.a_comb, s);
         hc_pre_norm(d.h, d.a_pre, l.attn_norm, D, H, T, g.eps, d.x, s);
-        if (!(l.mla ? ernie_mla(l, d, p0, T, err) : ernie_hca(l, d, p0, T, wp, err))) return false;
+        if (!(l.mla ? ernie_mla(L0, mi, d, p0, T, err) : ernie_hca(L0, mi, d, p0, T, wp, err))) return false;
+        if (L0.nm > 1) allreduce(d.ao, T * D, groups[(size_t) L0.grp].ar, mi, ++d.ar_seq, d.xcnt, s);
         hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
-        if (dump_l != nullptr) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
+        if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         // the FFN
         hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
         hc_split(d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, d.f_pre, d.f_post, d.f_comb, s);
         hc_pre_norm(d.h, d.f_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
-        if (!(l.n_exp == 0 ? ernie_dense(l, d, T, err) : ernie_moe(l, d, T, err))) return false;
+        if (!(l.n_exp == 0 ? ernie_dense(l, d, T, err) : ernie_moe(L0, mi, d, T, err))) return false;
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         return true;
     }
 
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
-        if (g.ernie) return layer_ernie(L0, p0, T, wp, err);
+        if (g.ernie) return layer_ernie(L0, mi, p0, T, wp, err);
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);

@@ -609,6 +609,11 @@ void ernie_route(const float* l0, const float* l1, int ld, const float* bias, co
 void situ_mul(const float* g, const float* u, size_t n, float beta, float lin, float* h, cudaStream_t s);
 /// VHA in place: token t's head h (o + t ld_t + h ld_h, D values) <- sum_g m[h][g] head g; m [H][H], H <= 64
 void vha_mix(float* o, const float* m, int T, int H, int D, size_t ld_t, size_t ld_h, cudaStream_t s);
+// (local, ERNIE TP) VHA split by heads: a member's part of z = U^T o, then o += V z (z summed over the group between)
+void vha_tp_z(const float* o, const float* u, int T, int H, int R, int D, size_t ld_t, size_t ld_h, float* z,
+              cudaStream_t s);
+void vha_tp_add(float* o, const float* v, const float* z, int T, int H, int R, int D, size_t ld_t, size_t ld_h,
+                cudaStream_t s);
 /// x *= sigmoid(gate), n values
 void sigmoid_mul(float* x, const float* gate, size_t n, cudaStream_t s);
 /// the logits' multimax in place (ranges, ts: 4 each)
