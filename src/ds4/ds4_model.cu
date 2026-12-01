@@ -19784,6 +19784,37 @@ struct Model::Impl {
         }
         return true;
     }
+    // (local, ERNIE TP) DS4_ERNIE_IX_SPLIT (on; 0 = off): a group of two splits each slab's indexer - a member scores and
+    // picks every other block of c.AI rows (the blocks as before, so each row's scores and picks are the same bits), the
+    // picks then shared (ernie_ix_share) - where the group's chunk all-reduce sums in FP32: the peer transport, or the
+    // copy engine's put and sums; not the host's sums or AR2's FP16 (DS4_AR2=2).  Both members' picks are the ones each
+    // computed alone before, with half the indexer's work each (at 200K deep: 0.94 of 2.65 GPU ms a token)
+    bool ernie_ix_split(const Layer& L0, const Dev& d) const {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_ERNIE_IX_SPLIT");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (!on || L0.nm != 2) return false;
+        const Group& G = groups[(size_t) d.grp];
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+        if (G.peer_arb_on) return true;
+#endif
+        return G.hred == nullptr && G.arb.ar2 != 2;
+    }
+    // (local, ERNIE TP) a slab's na rows' picks (ernie_ix_split) to both members: each row's as floats from the member that
+    // scored it and 0 from the other, summed over the group in pieces the all-reduce's stride and c.scores hold
+    void ernie_ix_share(Layer& L0, int mi, Dev& d, Chunk& c, int64_t pa, int na, cudaStream_t s) {
+        const ArGroup& ab = groups[(size_t) L0.grp].arb;
+        const int K = g.ix_topk;
+        const size_t cap = std::min(ab.stride, (size_t) c.AI * ((size_t) o.max_context + 64));
+        const int per = std::max(1, (int) std::min<size_t>((size_t) na, cap / (size_t) K));
+        for (int r0 = 0; r0 < na; r0 += per) {
+            const int n = std::min(per, na - r0);
+            ernie_sel_pack(c.e_sel + (size_t) r0 * kErnieSel, kErnieSel, (int) pa, r0, n, g.win, K, c.AI, mi, c.scores, s);
+            chunk_allreduce_on(d, c, ab, mi, c.scores, n * K, s, c.ar_aux);
+            ernie_sel_unpack(c.scores, (int) pa, r0, n, g.win, K, c.e_sel + (size_t) r0 * kErnieSel, kErnieSel, s);
+        }
+    }
     bool chunk_mla(Layer& L0, int mi, Dev& d, Chunk& c, int64_t p0, int T, std::string& err) {
         Layer& l = member(L0, mi);
         cudaStream_t s = d.st;
@@ -19829,7 +19860,10 @@ struct Model::Impl {
                     return false;
                 scale_rows(c.e_ixw, (size_t) na * 64, 1.0f / std::sqrt((float) IHD * IH), s);
                 ix_query(c.e_ixq, na, IH, R, (int) pa, d.freqs_mla, s);
-                for (int b0 = 0; b0 < na; b0 += c.AI) {   // (the scores' rows: c.AI at a time)
+                const bool ixs = ernie_ix_split(L0, d);   // (local)
+                int bi = 0;
+                for (int b0 = 0; b0 < na; b0 += c.AI, ++bi) {   // (the scores' rows: c.AI at a time)
+                    if (ixs && bi % 2 != mi) continue;   // (local, ernie_ix_split: block bi on member bi % 2)
                     const int nb = std::min(c.AI, na - b0);
                     const int64_t pb = pa + b0;
                     std::vector<int> nh((size_t) nb);
@@ -19846,6 +19880,7 @@ struct Model::Impl {
                     topk(c.scores, ss, nb, lim, nullptr, 0, 1, c.e_sel + (size_t) b0 * kErnieSel, kErnieSel, s);
                     CK(cudaStreamSynchronize(s));   // (nh: this host vector)
                 }
+                if (ixs) ernie_ix_share(L0, mi, d, c, pa, na, s);
                 sel_window_range(c.e_sel, kErnieSel, (int) pa, na, g.win, g.ix_topk, c.e_nsel, s);
                 if (!mla_attn(c.e_qa, l.m_cache, na, MH, KL, R, (int) pa, c.e_sel, kErnieSel, c.e_nsel, g.ix_topk + g.win,
                               l.sink, scale, c.o, s)) {

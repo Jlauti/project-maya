@@ -662,6 +662,13 @@ void sel_window(int* sel, int stride, const ErnieSel& c, int T, int win, int* ns
 /// consecutive positions from p0); a token's k picks as two rows of k / 2 (k even, the V4.1 paths' kPicks a row); rows
 /// doubled (out[2 t + r] = x[t]) and paired back (out[t] = x[2 t] + x[2 t + 1])
 void sel_window_range(int* sel, int stride, int p0, int T, int win, int topk, int* nsel, cudaStream_t s);
+/// (local, ERNIE TP) a slab's indexer picks shared over a group of two (the chunk path, DS4_ERNIE_IX_SPLIT): rows
+/// r0 .. r0 + n of a slab whose row 0 sits at p0 (sel: row r0's) - pack: row r's min(topk, p + 1 - win) picks as floats
+/// into out (n x topk) where this member mi scored it (its block of blk rows: member (r / blk) % 2), else 0; unpack:
+/// those picks back from the group's FP32 sum
+void ernie_sel_pack(const int* sel, int stride, int p0, int r0, int n, int win, int topk, int blk, int mi, float* out,
+                    cudaStream_t s);
+void ernie_sel_unpack(const float* x, int p0, int r0, int n, int win, int topk, int* sel, int stride, cudaStream_t s);
 void ernie_split_picks(const int* idx, const float* w, int in_stride, int k, int T, int* oidx, float* ow, int out_stride,
                        cudaStream_t s);
 void ernie_dup_rows(const float* x, int n, int T, float* out, cudaStream_t s);

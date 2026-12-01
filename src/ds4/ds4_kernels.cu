@@ -6158,6 +6158,34 @@ void scale_rows(float* x, size_t n, float a, cudaStream_t s) {
 void sel_window_range(int* sel, int stride, int p0, int T, int win, int topk, int* nsel, cudaStream_t s) {
     if (T > 0) pdl_launch(sel_window_range_kernel, T, 128, 0, s, sel, stride, p0, win, topk, nsel);
 }
+// (local, ERNIE TP) a slab's indexer picks shared over a group of two: rows r0 .. r0 + n of the slab (p0 its first row's
+// position), row r's k = min(topk, p + 1 - win) picks as floats (exact: positions below 2^24) where this member scored
+// it (block r / blk: member (r / blk) % 2), else 0 - the group's FP32 sum then holds every row's picks, bit for bit
+__global__ void ernie_sel_pack_kernel(const int* __restrict__ sel, int stride, int p0, int r0, int win, int topk, int blk,
+                                      int mi, float* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.x, r = r0 + t, p = p0 + r;
+    const int k = min(topk, max(0, p + 1 - win));
+    const bool own = (r / blk) % 2 == mi;
+    for (int i = threadIdx.x; i < topk; i += blockDim.x)
+        out[(size_t) t * topk + i] = own && i < k ? (float) sel[(size_t) t * stride + i] : 0.0f;
+}
+__global__ void ernie_sel_unpack_kernel(const float* __restrict__ x, int p0, int r0, int win, int topk,
+                                        int* __restrict__ sel, int stride) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.x, p = p0 + r0 + t;
+    const int k = min(topk, max(0, p + 1 - win));
+    for (int i = threadIdx.x; i < k; i += blockDim.x) sel[(size_t) t * stride + i] = (int) x[(size_t) t * topk + i];
+}
+void ernie_sel_pack(const int* sel, int stride, int p0, int r0, int n, int win, int topk, int blk, int mi, float* out,
+                    cudaStream_t s) {
+    if (n > 0) pdl_launch(ernie_sel_pack_kernel, n, 256, 0, s, sel, stride, p0, r0, win, topk, blk, mi, out);
+}
+void ernie_sel_unpack(const float* x, int p0, int r0, int n, int win, int topk, int* sel, int stride, cudaStream_t s) {
+    if (n > 0) pdl_launch(ernie_sel_unpack_kernel, n, 256, 0, s, x, p0, r0, win, topk, sel, stride);
+}
 void ernie_split_picks(const int* idx, const float* w, int in_stride, int k, int T, int* oidx, float* ow, int out_stride,
                        cudaStream_t s) {
     if (T > 0) pdl_launch(ernie_split_picks_kernel, cdiv(T * k, 256), 256, 0, s, idx, w, in_stride, k, T, oidx, ow, out_stride);
