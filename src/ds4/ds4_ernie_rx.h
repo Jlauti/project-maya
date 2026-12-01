@@ -24,6 +24,14 @@ typedef struct ernx_config {
     float beta, lin;          // SiTU-GLU's beta and linear beta
 } ernx_config;
 
+/// (version 2, local) The helper GPU as the library's runtime sees it - for the engine's report of its cards.
+typedef struct ernx_device {
+    uint32_t size, version;   // sizeof, 1 (the caller's)
+    char pci[32];             // its PCI address ("0000:03:00.0"; "" when the runtime can't say)
+    char name[96];            // the runtime's name for it
+    uint64_t total, free;     // its memory now, bytes
+} ernx_device;
+
 typedef struct ernx_stats {
     uint64_t pool_bytes, uploads, submits, experts;
 } ernx_stats;
@@ -44,6 +52,8 @@ typedef struct ernx_api {
     /// out[rows][dim].  One submit of either kind in flight a context.
     int (*submit_rows)(void* ctx, uint32_t rows, const uint32_t* count, const uint32_t* slots, const float* w,
                        const float* x, char* err, size_t n);
+    /// (version 2, local) Fills *out for the runtime's device `device` (out->size and ->version set by the caller).
+    int (*device)(int32_t device, ernx_device* out, char* err, size_t n);
 } ernx_api;
 
 /// a version 1 library's ernx_api: up to destroy

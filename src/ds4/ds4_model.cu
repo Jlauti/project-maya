@@ -23681,6 +23681,9 @@ struct Model::Impl {
     std::vector<float> rx_out;
     bool rx_dead = false;
     bool rx_v2 = false;   // (local, window campaign: the library has submit_rows - a verify window's picks to it too)
+    // (local: the helper card for the Monitor - its runtime's number, the experts it holds and their pools' bytes)
+    int rx_dev = -1, rx_held = 0;
+    size_t rx_pool_bytes = 0;
     int64_t rx_experts = 0;
     double rx_wait_ms = 0;
     // the helper's calls on a thread of their own: the runtime's host work for a submit and its wait (copies, launches,
@@ -23847,6 +23850,23 @@ struct Model::Impl {
         std::fprintf(stderr, "ds4: DS4_ERNIE_RX: %d experts (%.2f GB, %zu pools) on the helper GPU %d in %.1f s - %.0f%% of the "
                              "profile's picks\n", n_up, used / 1e9, rx_ctx.size(), dev, (now_ms() - t0) / 1000.0,
                      all_hits > 0 ? 100.0 * held_hits / all_hits : 0.0);
+        rx_dev = dev;
+        rx_held = n_up;
+        st.helper_held = n_up > 0 ? n_up : st.helper_held;   // (the STAT line's helper figures, as DeepSeek's helper's)
+        for (void* c : rx_ctx) {
+            ernx_stats xs{};
+            char m2[256];
+            if (rx_api->stats(c, &xs, m2, sizeof m2) == 0) rx_pool_bytes += (size_t) xs.pool_bytes;
+        }
+        if (rx_v2 && n_up > 0) {
+            ernx_device di{};
+            di.size = sizeof di;
+            di.version = 1;
+            char m2[256];
+            if (rx_api->device(dev, &di, m2, sizeof m2) == 0)
+                std::fprintf(stderr, "ds4: DS4_ERNIE_RX: the helper GPU %d is %s at %s (%.1f of %.1f GB free)\n", dev,
+                             di.name[0] ? di.name : "?", di.pci[0] ? di.pci : "?", di.free / 1e9, di.total / 1e9);
+        }
         (void) err;
         return true;
 #endif
@@ -24313,6 +24333,7 @@ struct Model::Impl {
         auto rx_fail = [&](const char* what, const char* msg) {
             if (!rx_dead) std::fprintf(stderr, "ds4: DS4_ERNIE_RX: %s: %s - its experts on the CPU lane from now on\n", what, msg);
             rx_dead = true;
+            st.helper_dead = 1;   // (the Monitor: "Helper unavailable")
         };
         bool rx_go = false;
         int rx_tick = 0;
@@ -24448,6 +24469,7 @@ struct Model::Impl {
                     st.cpu_experts += (int64_t) late.size();
                 }
                 rx_wait_ms += now_ms() - tw;
+                st.helper_ms += now_ms() - tw;
             }
             CK(cudaMemcpyAsync(d.e_cpu, h_part, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
         }
@@ -25538,6 +25560,48 @@ struct Model::Impl {
                 v.push_back(b);
             }
             cudaSetDevice(previous);
+        }
+        // (local) the ERNIE helper GPU (DS4_ERNIE_RX): its card as the helper library's own runtime sees it.  Its
+        // number: the engine's for the same card (one row with it - the helper's bytes added), else its runtime's own
+        // unless an engine row has that number (an NVIDIA engine, an AMD helper: two numberings), then the next free
+        if (rx_api != nullptr && rx_v2 && rx_held > 0 && rx_pool_bytes > 0) {
+            ernx_device di{};
+            di.size = sizeof di;
+            di.version = 1;
+            char m2[256];
+            if (rx_api->device(rx_dev, &di, m2, sizeof m2) == 0) {
+                auto bus = [](const char* s, unsigned (&k)[4]) {
+                    return s != nullptr && std::sscanf(s, "%x:%x:%x.%x", &k[0], &k[1], &k[2], &k[3]) == 4;
+                };
+                unsigned hk[4] = {};
+                const bool hb = bus(di.pci, hk);
+                int id = -1, top = helper_id;
+                for (const Dev& d : devs) {
+                    top = std::max(top, d.id);
+                    char p[32];
+                    unsigned dk[4] = {};
+                    if (hb && cudaDeviceGetPCIBusId(p, sizeof p, d.id) == cudaSuccess && bus(p, dk) &&
+                        std::equal(dk, dk + 4, hk))
+                        id = d.id;
+                }
+                if (id < 0) {
+                    id = rx_dev;
+                    for (const Dev& d : devs)
+                        if (d.id == id) id = -1;
+                    if (id == helper_id) id = -1;
+                    if (id < 0) id = top + 1;
+                }
+                std::snprintf(b, sizeof b, "INFO helper_gpu=%d helper_slots=%d helper_allocated_bytes=%zu", id, rx_held,
+                              rx_pool_bytes);
+                v.push_back(b);
+                std::snprintf(b, sizeof b, "VRAM dev=%d pci=%s total=%llu free=%llu weights=0 kv=0 kv_ram=0 act=0 drafter=0 "
+                                          "window=0 pool=0 helper=%zu tail=0 borrow=0 vision=0 vision_own=0 prompt=0 "
+                                          "tp=0 tp_n=1 slots=0 ctx=%lld layers=-1--1",
+                              id, di.pci[0] ? di.pci : "-", (unsigned long long) di.total, (unsigned long long) di.free,
+                              rx_pool_bytes, (long long) o.max_context);
+                v.push_back(b);
+            } else
+                (void) cudaGetLastError();
         }
         if (commit_kept > 0) {   // (Windows, an integrated GPU: the commit kept experts off the GPU - the server says so)
             std::snprintf(b, sizeof b,

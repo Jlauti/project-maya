@@ -240,6 +240,31 @@ int wait(void* opaque, float* out, char* err, size_t n) {
     });
 }
 
+int device(int32_t dev, ernx_device* out, char* err, size_t n) {
+    if (out == nullptr || out->size < sizeof(ernx_device) || out->version != 1) return message("bad device info", err, n);
+    try {
+        DevScope ds(dev);
+        size_t fr = 0, tot = 0;
+        ck(cudaMemGetInfo(&fr, &tot));
+        out->total = tot;
+        out->free = fr;
+        if (cudaDeviceGetPCIBusId(out->pci, (int) sizeof out->pci, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            out->pci[0] = 0;
+        }
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+            std::snprintf(out->name, sizeof out->name, "%s", p.name);
+        else {
+            (void) cudaGetLastError();
+            out->name[0] = 0;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        return message(e.what(), err, n);
+    }
+}
+
 int stats(void* opaque, ernx_stats* out, char* err, size_t n) {
     return invoke(opaque, err, n, [&](Ctx& c) {
         require(out != nullptr, "null stats");
@@ -273,10 +298,10 @@ int destroy(void** opaque, char* err, size_t n) {
     return rc;
 }
 
-const ernx_api kApi = {sizeof(ernx_api), 2, create, upload, submit, wait, stats, destroy, submit_rows};
+const ernx_api kApi = {sizeof(ernx_api), 2, create, upload, submit, wait, stats, destroy, submit_rows, device};
 
 }  // namespace
 
 extern "C" ERNX_EXPORT const ernx_api* ernx_get_api(uint32_t version) {
-    return version == 1 || version == 2 ? &kApi : nullptr;   // (version 2: submit_rows too)
+    return version == 1 || version == 2 ? &kApi : nullptr;   // (version 2: submit_rows and device too)
 }
