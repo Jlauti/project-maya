@@ -24878,12 +24878,12 @@ struct Model::Impl {
                 (void) cudaGetLastError();
                 return fail_at("cudaSetDevice failed");
             }
-            const cudaStream_t s = d.st;
+            const cudaStream_t s = d.st;   // (non-blocking: every copy and clear on it, ordered with the kernels)
             float *in = nullptr, *out = nullptr;
             unsigned* cnt = nullptr;
             if (cudaMalloc((void**) &in, n_in * 4) != cudaSuccess || cudaMalloc((void**) &out, 2 * set * 4) != cudaSuccess ||
                 cudaMalloc((void**) &cnt, kWin * sizeof(unsigned)) != cudaSuccess ||
-                cudaMemset(cnt, 0, kWin * sizeof(unsigned)) != cudaSuccess) {
+                cudaMemsetAsync(cnt, 0, kWin * sizeof(unsigned), s) != cudaSuccess) {
                 (void) cudaGetLastError();
                 if (in != nullptr) cudaFree(in);
                 if (out != nullptr) cudaFree(out);
@@ -24900,8 +24900,8 @@ struct Model::Impl {
                     for (int ffn = 0; ffn < 2 && bad.empty(); ++ffn) {
                         const Layer& l = *lp;
                         for (float& v : hin) v = rnd();
-                        if (cudaMemcpy(in, hin.data(), n_in * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-                            cudaMemset(out, 0xa5, 2 * set * 4) != cudaSuccess) {
+                        if (cudaMemcpyAsync(in, hin.data(), n_in * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                            cudaMemsetAsync(out, 0xa5, 2 * set * 4, s) != cudaSuccess) {
                             bad = "a copy failed";
                             break;
                         }
@@ -24922,9 +24922,10 @@ struct Model::Impl {
                                 break;
                             }
                         }
-                        if (cudaStreamSynchronize(s) != cudaSuccess ||
-                            cudaMemcpy(back.data(), out, 2 * set * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                            cudaMemcpy(cback.data(), cnt, kWin * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        if (cudaMemcpyAsync(back.data(), out, 2 * set * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                            cudaMemcpyAsync(cback.data(), cnt, kWin * sizeof(unsigned), cudaMemcpyDeviceToHost, s) !=
+                                cudaSuccess ||
+                            cudaStreamSynchronize(s) != cudaSuccess) {
                             (void) cudaGetLastError();
                             bad = "a launch or copy failed";
                             break;
