@@ -63,6 +63,9 @@ struct Ctx {
     int parts = 0;
     int rows = 0, rl0[kRows] = {}, rpn[kRows] = {};   // the last submit's rows; each row's first call and calls
     cudaStream_t s = nullptr;
+    cudaStream_t su = nullptr;       // (version 3) upload_slot's stream
+    unsigned char* stage = nullptr;  // (version 3) pinned: upload_slot's blob
+    bool up_busy = false;
     unsigned char* pool = nullptr;
     size_t stride = 0;
     float *x = nullptr, *h = nullptr, *out = nullptr;   // device: x [kRows][dim], h [8][ff], out [kLaunch][dim]
@@ -112,6 +115,8 @@ int create(const ernx_config* cfg, void** opaque, char* err, size_t n) {
         ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hplan), kLaunch * kCall * sizeof(unsigned long long),
                          cudaHostAllocDefault));
         ck(cudaHostAlloc(reinterpret_cast<void**>(&c->hw), kLaunch * kCall * sizeof(float), cudaHostAllocDefault));
+        ck(cudaStreamCreateWithFlags(&c->su, cudaStreamNonBlocking));
+        ck(cudaHostAlloc(reinterpret_cast<void**>(&c->stage), cfg->blob_bytes, cudaHostAllocDefault));
         c->filled.assign(cfg->slots, 0);
         c->stats.pool_bytes = c->stride * cfg->slots;
         *opaque = c;
@@ -150,6 +155,41 @@ int upload(void* opaque, uint32_t slot, const void* blob, size_t bytes, char* er
         c.filled[slot] = 1;
         ++c.stats.uploads;
     });
+}
+
+// (version 3, local) a slot refilled beside the submits: closed under the lock, the blob staged and copied on su
+// with the context unlocked (a submit of other slots runs meanwhile), opened again when the copy has landed
+int upload_slot(void* opaque, uint32_t slot, const void* blob, size_t bytes, char* err, size_t n) {
+    if (!opaque) return message("null context", err, n);
+    Ctx* c = static_cast<Ctx*>(opaque);
+    {
+        std::lock_guard<std::mutex> lk(c->mu);
+        if (c->poisoned) return message("context poisoned by a runtime failure", err, n);
+        if (!(slot < c->cfg.slots && blob != nullptr && bytes == c->cfg.blob_bytes && !c->up_busy))
+            return message("bad refill", err, n);
+        c->filled[slot] = 0;
+        c->up_busy = true;
+    }
+    int rc = 0;
+    try {
+        std::memcpy(c->stage, blob, bytes);
+        DevScope dev(c->cfg.device);
+        ck(cudaMemcpyAsync(c->pool + size_t(slot) * c->stride, c->stage, bytes, cudaMemcpyHostToDevice, c->su));
+        ck(cudaStreamSynchronize(c->su));
+    } catch (const GpuError& e) {
+        std::lock_guard<std::mutex> lk(c->mu);
+        c->poisoned = true;
+        rc = message(e.what(), err, n);
+    } catch (const std::exception& e) {
+        rc = message(e.what(), err, n);
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    c->up_busy = false;
+    if (rc == 0) {
+        c->filled[slot] = 1;
+        ++c->stats.uploads;
+    }
+    return rc;
 }
 
 int submit_rows(void* opaque, uint32_t rows, const uint32_t* count, const uint32_t* slots, const float* w,
@@ -281,6 +321,8 @@ int destroy(void** opaque, char* err, size_t n) {
         std::lock_guard<std::mutex> lk(c->mu);
         DevScope dev(c->cfg.device);
         if (c->s) cudaStreamSynchronize(c->s);
+        if (c->su) cudaStreamSynchronize(c->su);
+        cudaFreeHost(c->stage);
         cudaFree(c->pool);
         cudaFree(c->x);
         cudaFree(c->h);
@@ -298,10 +340,11 @@ int destroy(void** opaque, char* err, size_t n) {
     return rc;
 }
 
-const ernx_api kApi = {sizeof(ernx_api), 2, create, upload, submit, wait, stats, destroy, submit_rows, device};
+const ernx_api kApi = {sizeof(ernx_api), 3, create, upload, submit, wait, stats, destroy, submit_rows, device,
+                       upload_slot};
 
 }  // namespace
 
 extern "C" ERNX_EXPORT const ernx_api* ernx_get_api(uint32_t version) {
-    return version == 1 || version == 2 ? &kApi : nullptr;   // (version 2: submit_rows and device too)
+    return version >= 1 && version <= 3 ? &kApi : nullptr;   // (version 2: submit_rows and device; 3: upload_slot)
 }

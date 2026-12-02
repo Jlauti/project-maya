@@ -1578,9 +1578,16 @@ struct Model::Impl {
     // them over, so the cache's slots go to experts only the CPU lane holds.  0: the old behaviour (the cache copies
     // the helper's hot experts).  A dead helper (rx_dead) releases them.
     bool rx_excl = true;
-    bool rx_owned(const Layer& l, int e) const {
-        return rx_excl && !rx_dead && !l.rx_slot.empty() && l.rx_slot[(size_t) e] >= 0;
-    }
+    // (local) DS4_RX_TIER=1 (default 0; a version 3 helper library): the helper's experts follow use.  An expert the
+    // XTX cache takes from the helper (its swaps may, under this) leaves it, and the slot refills with the hottest
+    // expert only the CPU lane holds; with no slot free, the coldest helper expert gives way to a CPU-lane one hotter
+    // than DS4_RX_MARGIN x its heat + DS4_RX_BONUS (1.25, 1).  One refill at a time, read from the model file on a
+    // thread of its own (rx_up_loop) and put in with upload_slot; the tables change between windows only.  The
+    // recent-slot fills still pass the helper's experts over.
+    int rx_tier = 0;
+    float rx_margin = 1.25f, rx_bonus = 1.0f;
+    bool rx_has(const Layer& l, int e) const { return !rx_dead && !l.rx_slot.empty() && l.rx_slot[(size_t) e] >= 0; }
+    bool rx_owned(const Layer& l, int e) const { return rx_excl && !rx_tier && rx_has(l, e); }
     // (local) DS4_DSPARK_T=n: the DSpark block's rows, 1 .. the pack's dspark_block_size - n drafts a round (row 0 the
     // last token, the others the noise token).  Fewer rows, less drafter work a round: each row runs every block's
     // routed experts (ERNIE: 10 of 512, on the CPU lane under DS4_DRAFT_VRAM=0).  The block's rows attend to each
@@ -4230,6 +4237,11 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: ERNIE-5.5 decode trims %s (DS4_ERNIE_TRIM=%d: HC mix + split, the routers' pair, "
                                  "one copy of the picks, the MLA row counts pinned)\n",
                          ernie_trim ? "on" : "off", ernie_trim ? 1 : 0);
+        if (const char* v = ds4_env("DS4_RX_TIER")) {   // (local, MAYA_DS4_RX_TIER)
+            rx_tier = std::atoi(v) != 0 ? 1 : 0;
+            rx_margin = env_f("DS4_RX_MARGIN", 1.25f);
+            rx_bonus = env_f("DS4_RX_BONUS", 1.0f);
+        }
         if (const char* v = ds4_env("DS4_RX_EXCL")) {   // (local, MAYA_DS4_RX_EXCL)
             rx_excl = std::atoi(v) != 0;
             std::fprintf(stderr, "ds4: DS4_RX_EXCL=%d: the helper's experts %s\n", rx_excl ? 1 : 0,
@@ -13563,7 +13575,9 @@ struct Model::Impl {
             const bool fills = start_fills && !lend_held.load(std::memory_order_relaxed);
             for (size_t h = l.cpu_hits.size(); fills && h-- > 0 && started < recent_fills;) {
                 const int e = l.cpu_hits[h];
-                if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in || rx_owned(l, e)) continue;
+                if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in ||
+                    ((rx_excl || rx_tier) && rx_has(l, e)))
+                    continue;
                 int uses = 0;
                 for (const std::vector<int>& hv : l.rc_hist) uses += std::binary_search(hv.begin(), hv.end(), e) ? 1 : 0;
                 if (uses < recent_need) continue;
@@ -13848,6 +13862,7 @@ struct Model::Impl {
         }
         if (!o.expert_cache || cache_ths.empty()) return;
         cache_switch();
+        rx_tier_tick(T);   // (DS4_RX_TIER: between windows, as the swaps)
         decay_tokens += T;
         if (decay_tokens >= 256) {   // older use counts less: x0.9 every 256 tokens
             decay_tokens = 0;
@@ -13922,6 +13937,7 @@ struct Model::Impl {
                 l.ram[(size_t) sw.in] = -1;
             }
             l.slot[(size_t) sw.in] = l.spare_vram;
+            if (rx_tier && rx_has(l, sw.in)) rx_release(l, sw.in, true);   // (DS4_RX_TIER: the XTX has it now)
             if (l.nm == 1) set_vm(l, sw.in, l.spare_vram);
             l.hh[(size_t) sw.in] = {nullptr, nullptr, nullptr, nullptr};
             l.host[(size_t) sw.in] = nullptr;
@@ -24373,6 +24389,165 @@ struct Model::Impl {
     // (local: the helper card for the Monitor - its runtime's number, the experts it holds and their pools' bytes)
     int rx_dev = -1, rx_held = 0;
     size_t rx_pool_bytes = 0;
+    bool rx_v3 = false;   // (local: the library has upload_slot - DS4_RX_TIER)
+    // (DS4_RX_TIER) each pool's slots: (layer, expert); (-1, -1) free, (-3, -3) a refill under way, (-2, -2) lost
+    struct RxPool {
+        std::vector<std::pair<int, int>> mem;
+        std::vector<int> layers;   // (the layers whose experts it holds: their layout)
+    };
+    std::vector<RxPool> rx_pools;
+    struct RxUp {
+        int pool = -1, slot = -1, il = -1, e = -1;
+        bool ok = false;
+        double ms = 0;
+        char msg[256];
+    };
+    RxUp rx_up;
+    bool rx_up_busy = false;
+    std::atomic<int> rx_up_req{0}, rx_up_done{0};
+    std::thread rx_up_th;
+    std::vector<uint8_t> rx_up_file, rx_up_blob;
+    int64_t rx_promoted = 0, rx_backfills = 0, rx_refreshes = 0, rx_ups = 0, rx_up_fails = 0, rx_tier_tok = 0;
+    double rx_up_ms = 0;
+    void rx_up_loop() {   // (one refill at a time: the expert from the model file, as the movers read, then upload_slot)
+        int seen = 0;
+        for (;;) {
+            rx_up_req.wait(seen, std::memory_order_acquire);
+            const int r = rx_up_req.load(std::memory_order_acquire);
+            if (r < 0) return;
+            if (r == seen) continue;
+            seen = r;
+            RxUp& u = rx_up;
+            const double t0 = now_ms();
+            const Layer& l = L[(size_t) u.il];
+            u.msg[0] = 0;
+            size_t pb[3], tot = 0, need = 0;
+            for (int k = 0; k < 3; ++k) {
+                tot += (pb[k] = mx_part_bytes(l, k));
+                need = std::max(need, (size_t) l.lay.trellis[k] + pb[k]);
+            }
+            rx_up_file.resize(need);
+            rx_up_blob.resize(tot);
+            u.ok = read_mx_file(l, u.e, rx_up_file.data());
+            if (!u.ok) std::snprintf(u.msg, sizeof u.msg, "reading layer %d expert %d failed", u.il, u.e);
+            if (u.ok) {
+                size_t o = 0;
+                for (int k = 0; k < 3; ++k) {
+                    std::memcpy(rx_up_blob.data() + o, rx_up_file.data() + l.lay.trellis[k], pb[k]);
+                    o += pb[k];
+                }
+                u.ok = rx_api->upload_slot(rx_ctx[(size_t) u.pool], (uint32_t) u.slot, rx_up_blob.data(), tot, u.msg,
+                                           sizeof u.msg) == 0;
+            }
+            u.ms = now_ms() - t0;
+            rx_up_done.store(r, std::memory_order_release);
+        }
+    }
+    void rx_release(Layer& l, int e, bool promoted) {   // (between windows) expert e off the helper, its slot free
+        const int sl = l.rx_slot[(size_t) e];
+        l.rx_slot[(size_t) e] = -1;
+        rx_pools[(size_t) l.rx_ctx].mem[(size_t) sl] = {-1, -1};
+        --rx_held;
+        if (promoted) ++rx_promoted;
+    }
+    void rx_start_up(int pool, int sl, int il, int e) {
+        RxUp& u = rx_up;
+        u.pool = pool;
+        u.slot = sl;
+        u.il = il;
+        u.e = e;
+        rx_pools[(size_t) pool].mem[(size_t) sl] = {-3, -3};
+        rx_up_busy = true;
+        rx_up_req.fetch_add(1, std::memory_order_release);
+        rx_up_req.notify_one();
+    }
+    // (between windows) the refill that landed into the tables; then, idle, one pool's free slot refilled with its
+    // layers' hottest CPU-lane-only expert, else its coldest expert swapped for a much hotter one
+    void rx_tier_tick(int T) {
+        if (!rx_tier || rx_dead || rx_pools.empty()) return;
+        if (rx_up_busy && rx_up_done.load(std::memory_order_acquire) == rx_up_req.load(std::memory_order_acquire)) {
+            rx_up_busy = false;
+            const RxUp& u = rx_up;
+            ++rx_ups;
+            rx_up_ms += u.ms;
+            Layer& l = L[(size_t) u.il];
+            std::pair<int, int>& m = rx_pools[(size_t) u.pool].mem[(size_t) u.slot];
+            if (!u.ok) {
+                ++rx_up_fails;
+                m = {-2, -2};
+                std::fprintf(stderr, "ds4: DS4_RX_TIER: refill of a helper slot: %s - the slot stays empty\n", u.msg);
+            } else if (l.slot[(size_t) u.e] >= 0 || l.rx_slot[(size_t) u.e] >= 0) {
+                m = {-1, -1};   // (the XTX took it meanwhile)
+            } else {
+                l.rx_slot[(size_t) u.e] = u.slot;
+                m = {u.il, u.e};
+                ++rx_held;
+            }
+        }
+        rx_tier_tok += T;
+        if (rx_tier_tok >= 512) {
+            rx_tier_tok = 0;
+            std::fprintf(stderr, "ds4: DS4_RX_TIER: %lld to the XTX, %lld backfills, %lld refreshes; %lld refills "
+                                 "(%.1f ms each, %lld failed); the helper holds %d\n", (long long) rx_promoted,
+                         (long long) rx_backfills, (long long) rx_refreshes, (long long) rx_ups,
+                         rx_ups ? rx_up_ms / (double) rx_ups : 0.0, (long long) rx_up_fails, rx_held);
+            st.helper_held = rx_held;
+        }
+        if (rx_up_busy) return;
+        for (size_t pi = 0; pi < rx_pools.size(); ++pi) {
+            RxPool& p = rx_pools[pi];
+            int fs = -1, cs = -1;
+            float ch = 0.0f;
+            for (size_t sl = 0; sl < p.mem.size(); ++sl) {
+                const auto [il, e] = p.mem[sl];
+                if (il == -1) {
+                    if (fs < 0) fs = (int) sl;
+                    continue;
+                }
+                if (il < 0) continue;
+                Layer& l = L[(size_t) il];
+                if (l.slot[(size_t) e] >= 0) {   // (in the XTX by another way - a recent slot's fill: free it)
+                    rx_release(l, e, true);
+                    if (fs < 0) fs = (int) sl;
+                    continue;
+                }
+                const float h = l.heat[(size_t) e];
+                if (cs < 0 || h < ch) {
+                    cs = (int) sl;
+                    ch = h;
+                }
+            }
+            int hi = -1, he = -1;
+            float hh = 0.0f;
+            for (int il : p.layers) {
+                const Layer& l = L[(size_t) il];
+                for (int e = 0; e < l.n_exp; ++e) {
+                    if (l.heat[(size_t) e] <= hh || l.slot[(size_t) e] >= 0 || l.rx_slot[(size_t) e] >= 0 ||
+                        (l.swap_pending && e == l.sw_in))
+                        continue;
+                    bool filling = false;   // (only for a hotter one: a few a scan)
+                    for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
+                    if (filling) continue;
+                    hh = l.heat[(size_t) e];
+                    hi = il;
+                    he = e;
+                }
+            }
+            if (hi < 0) continue;
+            if (fs >= 0) {
+                ++rx_backfills;
+                rx_start_up((int) pi, fs, hi, he);
+                return;
+            }
+            if (cs >= 0 && hh > ch * rx_margin + rx_bonus) {
+                const auto [ci, ce] = p.mem[(size_t) cs];
+                rx_release(L[(size_t) ci], ce, false);
+                ++rx_refreshes;
+                rx_start_up((int) pi, cs, hi, he);
+                return;
+            }
+        }
+    }
     int64_t rx_experts = 0;
     double rx_wait_ms = 0;
     // the helper's calls on a thread of their own: the runtime's host work for a submit and its wait (copies, launches,
@@ -24428,8 +24603,10 @@ struct Model::Impl {
 #else
         void* h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
         auto fn = h ? reinterpret_cast<ernx_get_api_fn>(dlsym(h, "ernx_get_api")) : nullptr;
-        rx_api = fn ? fn(2) : nullptr;   // (local: version 2's submit_rows for verify windows; a version 1 library steps only)
-        rx_v2 = rx_api != nullptr && rx_api->version >= 2 && rx_api->size >= sizeof(ernx_api);
+        rx_api = fn ? fn(3) : nullptr;   // (local: version 3's upload_slot for DS4_RX_TIER)
+        rx_v3 = rx_api != nullptr && rx_api->version >= 3 && rx_api->size >= sizeof(ernx_api);
+        if (!rx_v3) rx_api = fn ? fn(2) : nullptr;   // (local: version 2's submit_rows for verify windows; a version 1 library steps only)
+        rx_v2 = rx_api != nullptr && rx_api->version >= 2 && rx_api->size >= ERNX_API_V2_SIZE;
         if (!rx_v2) rx_api = fn ? fn(1) : nullptr;
         if (rx_api == nullptr || rx_api->size < ERNX_API_V1_SIZE) {
             const char* e = dlerror();
@@ -24505,6 +24682,8 @@ struct Model::Impl {
                 continue;
             }
             rx_ctx.push_back(ctx);
+            rx_pools.emplace_back();
+            rx_pools.back().mem.assign(cfgs[pi].slots, {-2, -2});   // (lost until filled)
             for (uint32_t sl = 0; sl < cfgs[pi].slots; ++sl) {
                 const auto [il, e] = members[pi][sl];
                 Layer& l = L[(size_t) il];
@@ -24517,6 +24696,7 @@ struct Model::Impl {
                 if (l.rx_slot.empty()) l.rx_slot.assign((size_t) l.n_exp, -1);
                 l.rx_ctx = (int) rx_ctx.size() - 1;
                 l.rx_slot[(size_t) e] = (int) sl;
+                rx_pools.back().mem[sl] = {il, e};
                 ++n_up;
             }
         }
@@ -24528,6 +24708,9 @@ struct Model::Impl {
         if (!rx_ctx.empty()) {
             rx_th = std::thread([this] { rx_loop(); });
             rx_stop.f = [this] {
+                rx_up_req.store(-1, std::memory_order_release);   // (DS4_RX_TIER's refills first)
+                rx_up_req.notify_one();
+                if (rx_up_th.joinable()) rx_up_th.join();
                 rx_req.store(-1, std::memory_order_release);
                 rx_req.notify_one();
                 if (rx_th.joinable()) rx_th.join();
@@ -24535,6 +24718,20 @@ struct Model::Impl {
                     std::fprintf(stderr, "ds4: DS4_ERNIE_RX: %lld experts computed on the helper GPU (%.0f ms waited)\n",
                                  (long long) rx_experts, rx_wait_ms);
             };
+        }
+        if (rx_tier && !rx_ctx.empty() && !rx_v3) {
+            std::fprintf(stderr, "ds4: DS4_RX_TIER: needs a version 3 helper library (upload_slot) - off\n");
+            rx_tier = 0;
+        }
+        if (rx_tier && !rx_ctx.empty()) {
+            for (size_t il = 0; il < L.size(); ++il)
+                if (!L[il].mtp && L[il].rx_ctx >= 0 && !L[il].rx_slot.empty())
+                    rx_pools[(size_t) L[il].rx_ctx].layers.push_back((int) il);
+            rx_up_th = std::thread([this] { rx_up_loop(); });
+            std::fprintf(stderr, "ds4: DS4_RX_TIER: the helper's experts follow use - the XTX's take leaves it, a hotter "
+                                 "CPU-lane expert takes the coldest (margin %.2f, bonus %.1f)\n", rx_margin, rx_bonus);
+        } else if (rx_tier) {
+            rx_tier = 0;
         }
         std::fprintf(stderr, "ds4: DS4_ERNIE_RX: %d experts (%.2f GB, %zu pools) on the helper GPU %d in %.1f s - %.0f%% of the "
                              "profile's picks\n", n_up, used / 1e9, rx_ctx.size(), dev, (now_ms() - t0) / 1000.0,

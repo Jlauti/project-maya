@@ -54,10 +54,16 @@ typedef struct ernx_api {
                        const float* x, char* err, size_t n);
     /// (version 2, local) Fills *out for the runtime's device `device` (out->size and ->version set by the caller).
     int (*device)(int32_t device, ernx_device* out, char* err, size_t n);
+    /// (version 3, local) Refills `slot` with blob while submits run on the context: the slot closes first (a submit
+    /// naming it fails until the copy is done), the copy goes through a pinned buffer on a stream of its own, and the
+    /// call returns when it has landed.  One refill at a time a context, from one thread.
+    int (*upload_slot)(void* ctx, uint32_t slot, const void* blob, size_t bytes, char* err, size_t n);
 } ernx_api;
 
 /// a version 1 library's ernx_api: up to destroy
 #define ERNX_API_V1_SIZE offsetof(ernx_api, submit_rows)
+/// a version 2 library's ernx_api: up to device
+#define ERNX_API_V2_SIZE offsetof(ernx_api, upload_slot)
 
 typedef const ernx_api* (*ernx_get_api_fn)(uint32_t version);
 
