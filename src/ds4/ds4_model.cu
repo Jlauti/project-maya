@@ -1573,6 +1573,14 @@ struct Model::Impl {
     // host in one copy (a packed block on each side), and an MLA layer's indexer row counts from a pinned slot of its own
     // so the window no longer synchronizes the stream after the attention
     bool ernie_trim = true;
+    // (local) DS4_RX_EXCL=0|1 (default 1): the MI50 helper's experts (DS4_ERNIE_RX, rx_slot) stay out of the XTX
+    // expert cache - ernie_moe does not count a helper pick as a CPU-lane hit, and the swaps and recent-slot fills pass
+    // them over, so the cache's slots go to experts only the CPU lane holds.  0: the old behaviour (the cache copies
+    // the helper's hot experts).  A dead helper (rx_dead) releases them.
+    bool rx_excl = true;
+    bool rx_owned(const Layer& l, int e) const {
+        return rx_excl && !rx_dead && !l.rx_slot.empty() && l.rx_slot[(size_t) e] >= 0;
+    }
     // (local) DS4_DSPARK_T=n: the DSpark block's rows, 1 .. the pack's dspark_block_size - n drafts a round (row 0 the
     // last token, the others the noise token).  Fewer rows, less drafter work a round: each row runs every block's
     // routed experts (ERNIE: 10 of 512, on the CPU lane under DS4_DRAFT_VRAM=0).  The block's rows attend to each
@@ -4222,6 +4230,11 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: ERNIE-5.5 decode trims %s (DS4_ERNIE_TRIM=%d: HC mix + split, the routers' pair, "
                                  "one copy of the picks, the MLA row counts pinned)\n",
                          ernie_trim ? "on" : "off", ernie_trim ? 1 : 0);
+        if (const char* v = ds4_env("DS4_RX_EXCL")) {   // (local, MAYA_DS4_RX_EXCL)
+            rx_excl = std::atoi(v) != 0;
+            std::fprintf(stderr, "ds4: DS4_RX_EXCL=%d: the helper's experts %s\n", rx_excl ? 1 : 0,
+                         rx_excl ? "kept out of the XTX expert cache" : "may be copied to the XTX expert cache");
+        }
         if (const char* v = ds4_env("DS4_DSPARK_T")) {   // (local, MAYA_DS4_DSPARK_T)
             dspark_t = std::atoi(v);
             if (dspark_t < 1 || dspark_t > kWin) {
@@ -13550,7 +13563,7 @@ struct Model::Impl {
             const bool fills = start_fills && !lend_held.load(std::memory_order_relaxed);
             for (size_t h = l.cpu_hits.size(); fills && h-- > 0 && started < recent_fills;) {
                 const int e = l.cpu_hits[h];
-                if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in) continue;
+                if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in || rx_owned(l, e)) continue;
                 int uses = 0;
                 for (const std::vector<int>& hv : l.rc_hist) uses += std::binary_search(hv.begin(), hv.end(), e) ? 1 : 0;
                 if (uses < recent_need) continue;
@@ -13952,8 +13965,8 @@ struct Model::Impl {
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can
                 //  name them)
-                if (!filling && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && !(l.hr_n > 0 && hr_filling(l, e)) &&
-                    (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
+                if (!filling && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && !rx_owned(l, e) &&
+                    !(l.hr_n > 0 && hr_filling(l, e)) && (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
                     best = e;
             }
             if (best >= 0 && l.spare_vram >= 0 && !l.swap_pending && sw_inflight < c_inflight) {   // VRAM: the hottest in
@@ -25101,7 +25114,7 @@ struct Model::Impl {
                 if (lead) {
                     ++pr[e];
                     L0.heat[(size_t) e] += 1.0f;
-                    if (L0.slot[(size_t) e] < 0) L0.cpu_hits.push_back(e);
+                    if (L0.slot[(size_t) e] < 0 && !rx_owned(L0, e)) L0.cpu_hits.push_back(e);   // (DS4_RX_EXCL)
                 }
                 per[(size_t) e].push_back({t, i});
             }
