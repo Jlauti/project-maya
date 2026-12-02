@@ -1711,17 +1711,24 @@ class ErnieRewriter:
     """ERNIE-5.5-Flash's output (baidu's encoding_ernie / decoding_ernie protocol) rewritten, as it streams, into what
     OutputParser reads (DeepSeek's path: GLM's tool-call form with JSON values).  `<ernie:think>` opens reasoning
     (THINK_AGAIN, as MinimaxRewriter's), `</ernie:think>` is </think>.  A tool block - `<ernie:tool_call>` around
-    `<invoke name="N">` elements of `<parameter name="K">V</parameter>` - is held until it is whole, then each invoke
-    becomes `<tool_call>N<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>`: the protocol writes a string
-    parameter raw and any other value as JSON, so V is JSON-quoted where the tool's schema admits a string
-    (may_be_string), else taken as the JSON it spells (a number, a boolean, an object) or quoted when it is none.  A tag
-    split across deltas is held until it is whole."""
+    `<invoke name="N">` elements of `<parameter name="K">V</parameter>` - goes out as it is written: each invoke as
+    `<tool_call>N<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>`.  The protocol writes a string parameter
+    raw and any other value as JSON, so V is JSON-quoted where the tool's schema admits a string (may_be_string) and
+    goes out piece by piece as it arrives (OutputParser's "jstr" path sends the pieces on as the call's tool_args, as
+    DsmlRewriter's do: a client sees a long file being written, and its stream's idle timeout does not cut a call that
+    takes minutes to write); any other V is read whole at its end tag as the JSON it spells (a number, a boolean, an
+    object), or quoted when it is none.  `<` in a value is \\u003c (as DsmlRewriter's), so a value's text never ends the
+    call.  A tag split across deltas is held until it is whole.  MAYA_DS4_ERNIE_STREAM_TOOLS=0 holds each tool block
+    until it is whole, as before: the same text in one piece (for a block the model closes properly)."""
 
     MARKS = (ERNIE_THINK, ERNIE_THINK_END, ERNIE_CALL)
     INVOKE = re.compile(r'<invoke\s+name="([^"]+)">(.*?)</invoke>', re.S)
     PARAM = re.compile(r'<parameter\s+name="([^"]+)">(.*?)</parameter>', re.S)
+    INVOKE_OPEN = re.compile(r'<invoke\s+name="([^"]+)">')
+    PARAM_OPEN = re.compile(r'<parameter\s+name="([^"]+)">')
+    INVOKE_END, PARAM_END = "</invoke>", "</parameter>"
 
-    def __init__(self, tools: list[dict] | None = None):
+    def __init__(self, tools: list[dict] | None = None, stream: bool | None = None):
         self.types = {}
         for t in tools or []:
             f = t.get("function", t)
@@ -1729,16 +1736,33 @@ class ErnieRewriter:
             props = params.get("properties") or {}
             defs = {**(params.get("definitions") or {}), **(params.get("$defs") or {})}
             self.types[f.get("name")] = {k: may_be_string(v, defs) for k, v in props.items()}
+        self.stream = os.environ.get("MAYA_DS4_ERNIE_STREAM_TOOLS", "1") != "0" if stream is None else stream
         self.buf = ""
-        self.block = None   # a tool block's text while it is not whole
+        self.block = None        # inside a tool block: its text so far when held ("" when it streams)
+        self.where = "block"     # streaming, where in the block: block (between invokes) | invoke (between its
+        self.name = self.key = self.raw = ""     # parameters) | str | raw (in a string's value, in another's)
+
+    def _is_str(self, name: str, key: str) -> bool:
+        return self.types.get(name, {}).get(key, name not in self.types)
+
+    @staticmethod
+    def _esc(s: str) -> str:
+        """s as JSON string content - character by character, so a value's pieces escape to the whole's escape - with
+        `<` as \\u003c."""
+        return json.dumps(s, ensure_ascii=False)[1:-1].replace("<", "\\u003c")
+
+    @staticmethod
+    def _held(text: str, tags: tuple[str, ...]) -> int:
+        """Length of the longest suffix of `text` that is a proper prefix of one of `tags`."""
+        return max((n for t in tags for n in range(1, len(t)) if text.endswith(t[:n])), default=0)
 
     def _value(self, name: str, key: str, raw: str) -> str:
-        if self.types.get(name, {}).get(key, name not in self.types):
-            return json.dumps(raw, ensure_ascii=False)
+        if self._is_str(name, key):
+            return '"' + self._esc(raw) + '"'
         try:
-            return json.dumps(json.loads(raw), ensure_ascii=False)
+            return json.dumps(json.loads(raw), ensure_ascii=False).replace("<", "\\u003c")
         except ValueError:
-            return json.dumps(raw, ensure_ascii=False)
+            return '"' + self._esc(raw) + '"'
 
     def _calls(self, body: str) -> str:
         out = []
@@ -1749,11 +1773,72 @@ class ErnieRewriter:
             out.append("<tool_call>%s%s</tool_call>" % (name, args))
         return "".join(out)
 
+    def _end_value(self, text: str) -> str:
+        if self.where == "str":
+            return self._esc(text) + '"' + ARG_VAL_END
+        raw, self.raw = self.raw + text, ""
+        return self._value(self.name, self.key, raw) + ARG_VAL_END
+
+    def _stream(self) -> tuple[str, bool]:
+        """One step of a tool block that streams: (its text out, whether buf holds more to go on with)."""
+        b = self.buf
+        if self.where in ("str", "raw"):     # a value: up to its end tag
+            p, e = b.find(self.PARAM_END), b.find(ERNIE_CALL_END)
+            if p >= 0 and (e < 0 or p < e):
+                out = self._end_value(b[:p])
+                self.buf, self.where = b[p + len(self.PARAM_END):], "invoke"
+                return out, True
+            if e >= 0:                       # (the block ended inside the value: the value and its call end there)
+                out = self._end_value(b[:e]) + CALL_END
+                self.buf, self.block = b[e + len(ERNIE_CALL_END):], None
+                return out, True
+            keep = self._held(b, (self.PARAM_END, ERNIE_CALL_END))
+            text, self.buf = b[:len(b) - keep], b[len(b) - keep:]
+            if self.where == "raw":
+                self.raw += text
+                return "", False
+            return self._esc(text), False
+        hits = [(b.find(ERNIE_CALL_END), len(ERNIE_CALL_END), None)]
+        m = (self.INVOKE_OPEN if self.where == "block" else self.PARAM_OPEN).search(b)
+        if m:
+            hits.append((m.start(), m.end() - m.start(), m.group(1)))
+        if self.where == "invoke":
+            hits.append((b.find(self.INVOKE_END), len(self.INVOKE_END), ""))
+        hits = [h for h in hits if h[0] >= 0]
+        if not hits:                         # (what stands between the tags is dropped; a tag still arriving is held)
+            k = b.rfind("<")
+            self.buf = b[k:] if k >= 0 else ""
+            return "", False
+        i, n, what = min(hits, key=lambda h: h[0])
+        self.buf = b[i + n:]
+        if what is None:                     # </ernie:tool_call> (an invoke it leaves open ends with it)
+            self.block = None
+            return (CALL_END if self.where == "invoke" else ""), True
+        if self.where == "block":            # <invoke name="N">
+            self.name, self.where = what, "invoke"
+            return CALL_START + what, True
+        if what == "":                       # </invoke>
+            self.where = "block"
+            return CALL_END, True
+        self.key = what                      # <parameter name="K">
+        head = ARG_KEY + what + ARG_KEY_END + ARG_VAL
+        if self._is_str(self.name, what):
+            self.where = "str"
+            return head + '"', True
+        self.where, self.raw = "raw", ""
+        return head, True
+
     def feed(self, text: str) -> str:
         self.buf += text
         out = []
         while self.buf:
-            if self.block is not None:   # inside a tool block: until its end
+            if self.block is not None and self.stream:   # inside a tool block: passed on as it is written
+                piece, more = self._stream()
+                out.append(piece)
+                if not more:
+                    break
+                continue
+            if self.block is not None:   # inside a tool block, held: until its end
                 j = self.buf.find(ERNIE_CALL_END)
                 if j < 0:
                     self.block += self.buf
@@ -1778,12 +1863,23 @@ class ErnieRewriter:
             elif m == ERNIE_THINK_END:
                 out.append(THINK_END)
             else:
-                self.block = ""
+                self.block, self.where = "", "block"
         return "".join(out)
 
     def finish(self) -> str:
         out = self.buf
         self.buf = ""
+        if self.block is not None and self.stream:
+            # (the answer ended inside a block: a value's held text goes out, and an announced call is left open for
+            # OutputParser.finish, which ends it as it ends any model's)
+            if self.where == "str":
+                out = self._esc(out)
+            elif self.where == "raw":
+                out = (self.raw + out).replace("<", "\\u003c")
+            else:
+                out = ""
+            self.block, self.raw = None, ""
+            return out
         if self.block is not None:   # (a block the answer cut short: its whole invokes)
             out += self._calls(self.block)
             self.block = None
