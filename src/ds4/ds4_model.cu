@@ -1573,6 +1573,24 @@ struct Model::Impl {
     // host in one copy (a packed block on each side), and an MLA layer's indexer row counts from a pinned slot of its own
     // so the window no longer synchronizes the stream after the attention
     bool ernie_trim = true;
+    // (local) DS4_DSPARK_T=n: the DSpark block's rows, 1 .. the pack's dspark_block_size - n drafts a round (row 0 the
+    // last token, the others the noise token).  Fewer rows, less drafter work a round: each row runs every block's
+    // routed experts (ERNIE: 10 of 512, on the CPU lane under DS4_DRAFT_VRAM=0).  The block's rows attend to each
+    // other, so a shorter block's drafts can differ from the first ones of a longer block.  Unset: the pack's.
+    // DS4_DRAFT_PROF=N: Stats::dprof_ms
+    int dspark_t = 0;
+    int draft_prof = 0;
+    int d_rows() const { return dspark_t > 0 && dspark_t < g.d_block ? dspark_t : g.d_block; }
+    double dprof_sync() {   // (DS4_DRAFT_PROF) every device's stream finished; the time then
+        int cur = 0;
+        cudaGetDevice(&cur);
+        for (Dev& e : devs) {
+            cudaSetDevice(e.id);
+            cudaStreamSynchronize(e.st);
+        }
+        cudaSetDevice(cur);
+        return now_ms();
+    }
     size_t ixn_layers() const { return (size_t) (g.nl + g.n_mtp + 1); }   // (DS4_ERNIE_TRIM: the pinned slots, kWin each)
     unsigned d_xseq = 0;   // (DS4_DECODE_TRIM 8) the drafter's hand-off sequence (its flags only ever rise)
     size_t dhand_x() const { return (size_t) kWin * ((size_t) g.hc * g.dim * 4 + 8 * 4); }   // (the x rows' offset)
@@ -4204,6 +4222,19 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: ERNIE-5.5 decode trims %s (DS4_ERNIE_TRIM=%d: HC mix + split, the routers' pair, "
                                  "one copy of the picks, the MLA row counts pinned)\n",
                          ernie_trim ? "on" : "off", ernie_trim ? 1 : 0);
+        if (const char* v = ds4_env("DS4_DSPARK_T")) {   // (local, MAYA_DS4_DSPARK_T)
+            dspark_t = std::atoi(v);
+            if (dspark_t < 1 || dspark_t > kWin) {
+                err = std::string("DS4_DSPARK_T=") + v + ": 1 .. the block's rows";
+                return false;
+            }
+            std::fprintf(stderr, "ds4: DSpark block of %d rows (DS4_DSPARK_T; the pack's %d)\n", d_rows(), g.d_block);
+        }
+        if (const char* v = ds4_env("DS4_DRAFT_PROF")) {   // (local, MAYA_DS4_DRAFT_PROF)
+            draft_prof = std::max(0, std::atoi(v));
+            if (draft_prof > 0)
+                std::fprintf(stderr, "ds4: DS4_DRAFT_PROF: one drafter round in %d timed by phase\n", draft_prof);
+        }
         if (const char* v = ds4_env("DS4_ROUTE_FUSE")) {   // (MAYA_DS4_ROUTE_FUSE)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_ROUTE_FUSE=") + v + ": 2, 1 or 0";
@@ -18534,9 +18565,19 @@ struct Model::Impl {
 #endif
         out.clear();
         conf.clear();
-        const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
+        const int T = d_rows(), D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;   // (local: DS4_DSPARK_T)
         const int64_t p0 = pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
+        // (local, DS4_DRAFT_PROF: this round timed - each phase to every device's finish)
+        const bool dpf = draft_prof > 0 && st.drafts_rounds % draft_prof == 0;
+        double dpf_t = dpf ? dprof_sync() : 0.0;
+        const int64_t dpf_cx = st.cpu_experts;
+        const auto dpf_mark = [&](int k) {
+            if (!dpf) return;
+            const double t = dprof_sync();
+            st.dprof_ms[k] += t - dpf_t;
+            dpf_t = t;
+        };
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
@@ -18559,6 +18600,7 @@ struct Model::Impl {
         if (dump_d != nullptr && h_dump == nullptr &&
             (!halloc(h_dump, (size_t) g.n_mtp * kWin * H * D, err) || !halloc(h_dump_ring, (size_t) g.n_mtp * rs, err)))
             return false;
+        dpf_mark(0);
         int cur = d_dev;   // the device the block's rows are on
         std::vector<char> handed(devs.size(), 0);   // (DS4_DECODE_TRIM 8: a device's one block hand-off region)
         for (int i = 0; i < g.n_mtp; ++i) {
@@ -18616,6 +18658,8 @@ struct Model::Impl {
             }
         }
         pp_mark(6);
+        dpf_mark(1);
+        if (dpf) st.dprof_cpu_exp += st.cpu_experts - dpf_cx;
         Dev& dl = devs[(size_t) cur];   // the last block's device: the drafts' rows
         cudaSetDevice(dl.id);
         if (g.ernie) {   // (local: ERNIE's drafter collapses its streams as its head does - mhc_contract, its own weights)
@@ -18683,6 +18727,7 @@ struct Model::Impl {
             if (!lazy && !head_share(e, m, e.ao, T, err, !mk)) return false;
         }
         pp_mark(7);
+        dpf_mark(2);
         h_idx[0] = y;
         maya::kernels::SamplerParams sp;
         sp.greedy = true;
@@ -18776,6 +18821,7 @@ struct Model::Impl {
             CK(cudaStreamSynchronize(hd.st));
         }
         pp_mark(8);
+        dpf_mark(3);
         int tok[kWin + 1];
         float cf[kWin];
         for (int i = 0; i <= T; ++i) tok[i] = h_idx[i];
@@ -18800,6 +18846,11 @@ struct Model::Impl {
             std::fflush(dump_d);
             cudaSetDevice(hd.id);
         }
+        dpf_mark(4);
+        if (dpf) {
+            ++st.dprof_rounds;
+            st.dprof_rows += T;
+        }
         for (int i = 0; i < made; ++i) {
             out.push_back(tok[i + 1]);
             conf.push_back(cf[i]);
@@ -18814,7 +18865,7 @@ struct Model::Impl {
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
-        const int T = g.d_block;
+        const int T = d_rows();   // (local: DS4_DSPARK_T)
         if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
             dump_d != nullptr || lend_broken)
             return false;
@@ -18849,7 +18900,7 @@ struct Model::Impl {
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
-        const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
+        const int T = d_rows(), D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;   // (local: DS4_DSPARK_T)
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
         int tk[kWin];
@@ -26766,7 +26817,7 @@ void Model::set_images(std::vector<Image> images) {
     std::sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.start < b.start; });
     p_->imgs = std::move(images);
 }
-int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
+int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->d_rows() : 0; }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n) {
     Impl& p = *p_;

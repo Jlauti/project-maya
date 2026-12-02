@@ -2142,6 +2142,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                          (double) (s.helper_experts - s_dec.helper_experts) / fed, sd.layer_ms - s0.layer_ms,
                          sd.head_ms - s0.head_ms, sd.cpu_ms - s0.cpu_ms, sd.gpu_wait_ms - s0.gpu_wait_ms);
         }
+        if (s.dprof_rounds > s_dec.dprof_rounds) {   // (local, DS4_DRAFT_PROF: the drafter's timed rounds by phase)
+            const double n = (double) (s.dprof_rounds - s_dec.dprof_rounds);
+            const auto ph = [&](int i) { return (s.dprof_ms[i] - s_dec.dprof_ms[i]) / n; };
+            std::fprintf(stderr, "maya ds4 serve: drafter (DS4_DRAFT_PROF): %.0f rounds timed, %.1f rows, %.2f ms a round - "
+                                 "setup %.2f, blocks %.2f, norm + head %.2f, picks + confidence %.2f, rest %.2f; %.1f "
+                                 "CPU-lane experts a round in its blocks\n",
+                         n, (double) (s.dprof_rows - s_dec.dprof_rows) / n, ph(0) + ph(1) + ph(2) + ph(3) + ph(4), ph(0),
+                         ph(1), ph(2), ph(3), ph(4), (double) (s.dprof_cpu_exp - s_dec.dprof_cpu_exp) / n);
+        }
         if (std::getenv("DS4_WIN_PROF") != nullptr) {   // (local, window campaign: steps of one and windows apart)
             for (int b = 0; b < 2; ++b) {
                 const double n = (double) (s.wp_n[b] - s_dec.wp_n[b]);

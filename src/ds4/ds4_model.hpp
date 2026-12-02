@@ -174,6 +174,11 @@ struct Stats {
     // per draft position (the 1st .. 8th of a round): verified with all the drafts before it accepted, and accepted
     int64_t draft_reached[8] = {}, draft_kept[8] = {};
     double draft_ms = 0.0, verify_ms = 0.0;   // the drafter's time, the verification windows' time
+    // (local) DS4_DRAFT_PROF=N: one drafter round in N timed by phase, every device synchronized at each phase's end -
+    // 0 its setup and embedding, 1 its blocks, 2 the final norm and the head, 3 the picks, the confidence and their copy
+    // back, 4 the rest - and the CPU-lane experts its blocks ran, the rounds' rows
+    double dprof_ms[5] = {};
+    int64_t dprof_rounds = 0, dprof_cpu_exp = 0, dprof_rows = 0;
     // the prompt path's room (a GGUF's VRAM expert slots lent to a run's buffers): experts read back into VRAM at its
     // hand-backs, and the time; a prompt read in parts that kept it between its parts (Model::feed_part): the experts
     // held out of VRAM meanwhile (summed over its pauses), and the decode's picks of them (the CPU lane's, or the PCIe
