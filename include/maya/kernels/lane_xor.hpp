@@ -4,14 +4,16 @@
 // ones a sum.  On RDNA (gfx10 and later, 32-lane waves) the same value moves in registers: DPP quad_perm for 1 and 2,
 // row_xmask for 4 and 8, v_permlanex16 for 16 (exl3.cu's xor_lane, commit 1662a28).  The same value is moved, so a sum
 // built from it keeps its order of operations and its bits.  For whole-warp calls only (every lane active), which is
-// what __shfl_xor_sync(0xffffffffu, ...) already asks for.  MAYA_XOR_BPERMUTE keeps the shuffle; CUDA, wave64 HIP
-// builds and older AMD GPUs take the shuffle as before.
+// what __shfl_xor_sync(0xffffffffu, ...) already asks for.  MAYA_XOR_BPERMUTE keeps the shuffle; CUDA, wave64 waves
+// and older AMD GPUs take the shuffle as before.  (local) The wave size decides, in each device pass: MAYA_HIP_WAVE64 is
+// set for the whole build when a wave64 card is among its targets, which had sent a mixed gfx1100 + gfx906 build's RDNA
+// code to the shuffle too; __builtin_amdgcn_wavefrontsize() folds to 32 there unless -mwavefrontsize64.
 #pragma once
 
 template <int M>
 __device__ __forceinline__ float maya_lane_xor(float v) {
-#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64) && !defined(MAYA_XOR_BPERMUTE) && \
-    (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+#if defined(MAYA_USE_HIP) && !defined(MAYA_XOR_BPERMUTE) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    if (__builtin_amdgcn_wavefrontsize() != 32) return __shfl_xor_sync(0xffffffffu, v, M);
     const int x = __builtin_bit_cast(int, v);
     int r;
     if constexpr (M == 1) r = __builtin_amdgcn_update_dpp(0, x, 0xB1, 0xF, 0xF, false);         // quad_perm [1,0,3,2]
