@@ -784,6 +784,12 @@ struct Dev {
     float *e_dhfn = nullptr, *e_dhsc = nullptr, *e_dhba = nullptr;   // (local: the ERNIE drafter's mhc_contract)
     int* e_hidx = nullptr;
     float* e_hw = nullptr;
+    // (local, DS4_ERNIE_TRIM) a decode call's picks, weights and latent rows packed on the device - [picks T x
+    //  kErniePicks | weights T x kErniePicks | latent T x E], T the call's rows - and the host's copy of them (pinned; a
+    //  member copies the first two); each MLA layer's indexer row counts on the host (kWin a layer, pinned)
+    float* e_pk = nullptr;
+    float* e_hpk = nullptr;
+    int* e_hixn = nullptr;
 };
 
 // the chunked prompt path's buffers on a device: a chunk of C tokens through a layer at once (the attention in slabs of
@@ -1561,6 +1567,13 @@ struct Model::Impl {
     // by xfer_put / xfer_get (host-mapped rows and a flag, as the pipeline's groups hand theirs) instead of copies
     // through pinned memory and events
     int decode_trim = 0;
+    // (local) DS4_ERNIE_TRIM=0: ERNIE-5.5's decode as before.  Unset or 1: its exact launch trims, checked at load
+    // (ernie_trim_check) - each HC's mix and split in one launch (hc_mix_split: hc_mix's code, the RMS's epsilon outside
+    // the root, then hc_split's), the two routers' gates in one (gemv_f32_pair), the picks / weights / latent rows to the
+    // host in one copy (a packed block on each side), and an MLA layer's indexer row counts from a pinned slot of its own
+    // so the window no longer synchronizes the stream after the attention
+    bool ernie_trim = true;
+    size_t ixn_layers() const { return (size_t) (g.nl + g.n_mtp + 1); }   // (DS4_ERNIE_TRIM: the pinned slots, kWin each)
     unsigned d_xseq = 0;   // (DS4_DECODE_TRIM 8) the drafter's hand-off sequence (its flags only ever rise)
     size_t dhand_x() const { return (size_t) kWin * ((size_t) g.hc * g.dim * 4 + 8 * 4); }   // (the x rows' offset)
     size_t dhand_bytes() const { return dhand_x() + (size_t) kWin * g.dim * 4; }
@@ -4180,6 +4193,17 @@ struct Model::Impl {
                              decode_trim & 4 ? " the snapshot / latent copies one kernel each;" : "",
                              decode_trim & 8 ? " the drafter's hand-offs by xfer;" : "");
         }
+        if (const char* v = ds4_env("DS4_ERNIE_TRIM")) {   // (local, MAYA_DS4_ERNIE_TRIM)
+            if (std::strcmp(v, "0") != 0 && std::strcmp(v, "1") != 0) {
+                err = std::string("DS4_ERNIE_TRIM=") + v + ": 1 or 0";
+                return false;
+            }
+            ernie_trim = std::strcmp(v, "1") == 0;
+        }
+        if (g.ernie)
+            std::fprintf(stderr, "ds4: ERNIE-5.5 decode trims %s (DS4_ERNIE_TRIM=%d: HC mix + split, the routers' pair, "
+                                 "one copy of the picks, the MLA row counts pinned)\n",
+                         ernie_trim ? "on" : "off", ernie_trim ? 1 : 0);
         if (const char* v = ds4_env("DS4_ROUTE_FUSE")) {   // (MAYA_DS4_ROUTE_FUSE)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_ROUTE_FUSE=") + v + ": 2, 1 or 0";
@@ -4819,7 +4843,8 @@ struct Model::Impl {
                      dalloc(d, d.freqs_mla, 64, err) && dalloc(d, d.e_cpu, W * E, err) &&
                      dalloc(d, d.e_ixq, W * g.ix_heads * g.ix_hd, err) && dalloc(d, d.e_ixk, W * g.ix_hd, err) &&
                      dalloc(d, d.e_ixw, W * 64, err) && dalloc(d, d.e_sel, W * kErnieSel, err) &&
-                     dalloc(d, d.e_nsel, W, err) && dalloc(d, d.e_ixn, W, err) && dalloc(d, d.e_ixd, 1, err);
+                     dalloc(d, d.e_nsel, W, err) && dalloc(d, d.e_ixn, W, err) && dalloc(d, d.e_ixd, 1, err) &&
+                     dalloc(d, d.e_pk, (size_t) kWin * (2 * kErniePicks) + (size_t) kWin * E, err);
                 if (!ok) return false;
                 const std::vector<float> ones((size_t) g.hd, 1.0f);
                 CK(cudaMemcpy(d.e_ones, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice));
@@ -5084,7 +5109,10 @@ struct Model::Impl {
             return false;
         if (g.ernie)   // (local, ERNIE TP: each device's own picks on the host)
             for (Dev& dv : devs)
-                if (!halloc(dv.e_hidx, (size_t) kWin * hpk, err) || !halloc(dv.e_hw, (size_t) kWin * hpk, err)) return false;
+                if (!halloc(dv.e_hidx, (size_t) kWin * hpk, err) || !halloc(dv.e_hw, (size_t) kWin * hpk, err) ||
+                    !halloc(dv.e_hpk, (size_t) kWin * (2 * hpk + (size_t) g.edim()), err) ||
+                    !halloc(dv.e_hixn, ixn_layers() * kWin, err))
+                    return false;
         if (pk.eg_layers > 0) {
             // the Engram rows' reader: threads enough to keep an SSD's queue busy (reads from the page cache need few);
             // the row cache a small share of the RAM free (DS4_ENGRAM_CACHE_MB: its size, 0 off; DS4_ENGRAM_THREADS)
@@ -5476,6 +5504,7 @@ struct Model::Impl {
                 return false;   // (MAYA_DS4_ROUTER_CHECK=1: at load, no request yet)
             if ((decode_trim & 3) && !trim_q8_check(err)) return false;   // (DS4_DECODE_TRIM: no request yet)
             if ((decode_trim & 12) && !trim_copy_check(err)) return false;
+            if (g.ernie && ernie_trim && !ernie_trim_check(err)) return false;   // (DS4_ERNIE_TRIM: no request yet)
             if (route_fuse_win && !(route_fuse_check(err, 3) && route_fuse_check(err, kWin)))   // (=2: windows too)
                 return false;
             if (tp_uneven && (std::getenv("MAYA_DS4_TP_CHECK") != nullptr || std::getenv("DS4_TP_CHECK") != nullptr) &&
@@ -24773,7 +24802,12 @@ struct Model::Impl {
             ix_query(d.e_ixq, T, IH, R, (int) p0, d.freqs_mla, s);
             Rows lim;
             ErnieSel es;
-            int nh[kWin], nmax = 0;
+            // (DS4_ERNIE_TRIM: the row counts in this layer's pinned slot - the copy reads them after this returns, and
+            //  the slot is written again only a decode call later, long past this device's next routing wait - so the
+            //  stream is not synchronized after the attention)
+            int nh_own[kWin], nmax = 0;
+            const bool pin = ernie_trim && d.e_hixn != nullptr && T <= kWin && l.il >= 0 && (size_t) l.il < ixn_layers();
+            int* const nh = pin ? d.e_hixn + (size_t) l.il * kWin : nh_own;
             for (int t = 0; t < T; ++t) {
                 const int pt = (int) p0 + t;
                 lim.n[t] = nh[t] = std::max(0, pt + 1 - g.win);   // (the rows older than the query's window)
@@ -24791,12 +24825,135 @@ struct Model::Impl {
                 err = "ERNIE-5.5: the MLA attention refused " + std::to_string(g.ix_topk + g.win) + " keys";
                 return false;
             }
-            CK(cudaStreamSynchronize(s));   // (nh: the host's array the copy reads)
+            if (!pin) CK(cudaStreamSynchronize(s));   // (nh: the host's array the copy reads)
         }
         mla_vup(d.e_olat, l.m_wuv, T, MH, KL, V, d.e_ov, s);
         ernie_vha(L0, l, mi, d, d.e_ov, T, MH, V, (size_t) MH * V, (size_t) V, d.e_qa, s);   // (e_qa: read, free now)
         sigmoid_mul(d.e_ov, d.e_gate, (size_t) T * MH * V, s);
         return mv(d, {job(l.wo_b, d.e_ov, d.ao, T, (size_t) MH * V, D)}, err);
+    }
+    // (local, DS4_ERNIE_TRIM) at load: on each device, its trimmed launches against the old ones, byte for byte, on
+    // random rows (1, 3 and kWin) through the first and last ERNIE layer it holds and its first MoE layer - each HC's mix
+    // and split (the attention's and the FFN's weights), and the routers' gates; and the mix-split counters left 0.  (The
+    // packed copy and the pinned row counts move the same bytes as before.)
+    bool ernie_trim_check(std::string& err) {
+        const int D = g.dim, H = g.hc, NM = (2 + H) * H;
+        if (NM > 32 || H > 8 || D % 4 != 0) {
+            err = "DS4_ERNIE_TRIM: not this model's shapes (HC " + std::to_string(H) + ", dim " + std::to_string(D) + ")";
+            return false;
+        }
+        uint32_t st = 0x51ed2701u;
+        auto rnd = [&]() {
+            st = st * 1664525u + 1013904223u;
+            return (float) (int) (st % 2001u - 1000u) / 250.0f;   // -4 .. 4
+        };
+        // one set of outputs (floats): mixes kWin x 32 | pre kWin x 8 | post kWin x 8 | comb kWin x 64 | gate logits
+        // kWin x 1024 | second gate's kWin x 1024
+        const size_t oM = 0, oP = oM + kWin * 32, oQ = oP + kWin * 8, oC = oQ + kWin * 8, oG = oC + kWin * 64,
+                     oG1 = oG + (size_t) kWin * 1024, set = oG1 + (size_t) kWin * 1024;
+        const size_t n_in = (size_t) kWin * H * D + (size_t) kWin * D;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            std::vector<const Layer*> ls;
+            const Layer *last = nullptr, *moe = nullptr;
+            for (const Layer& l0 : L)
+                if (!l0.mtp)
+                    for (int m = 0; m < l0.nm; ++m) {
+                        const Layer& x = member(l0, m);
+                        if (x.dev != (int) di || x.hca_fn == nullptr || x.hcf_fn == nullptr) continue;
+                        if (ls.empty()) ls.push_back(&x);
+                        if (moe == nullptr && x.n_exp > 0 && x.gate_w != nullptr && x.gate_w1 != nullptr) moe = &x;
+                        last = &x;
+                    }
+            if (ls.empty()) continue;
+            for (const Layer* x : {last, moe})
+                if (x != nullptr && std::find(ls.begin(), ls.end(), x) == ls.end()) ls.push_back(x);
+            auto fail_at = [&](const std::string& why) {
+                err = "ERNIE trim check on CUDA" + std::to_string(d.id) + ": " + why;
+                std::fprintf(stderr, "ds4: CUDA%d ERNIE trim check FAILED: %s (DS4_ERNIE_TRIM=0 turns the trims off)\n",
+                             d.id, why.c_str());
+                return false;
+            };
+            if (cudaSetDevice(d.id) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return fail_at("cudaSetDevice failed");
+            }
+            const cudaStream_t s = d.st;
+            float *in = nullptr, *out = nullptr;
+            unsigned* cnt = nullptr;
+            if (cudaMalloc((void**) &in, n_in * 4) != cudaSuccess || cudaMalloc((void**) &out, 2 * set * 4) != cudaSuccess ||
+                cudaMalloc((void**) &cnt, kWin * sizeof(unsigned)) != cudaSuccess ||
+                cudaMemset(cnt, 0, kWin * sizeof(unsigned)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (in != nullptr) cudaFree(in);
+                if (out != nullptr) cudaFree(out);
+                if (cnt != nullptr) cudaFree(cnt);
+                return fail_at("its buffers");
+            }
+            float *h = in, *x = in + (size_t) kWin * H * D, *a = out, *b = out + set;
+            std::vector<float> hin(n_in), back(2 * set);
+            std::vector<unsigned> cback(kWin);
+            std::string bad;
+            int runs = 0;
+            for (const Layer* lp : ls)
+                for (int T : {1, 3, kWin})
+                    for (int ffn = 0; ffn < 2 && bad.empty(); ++ffn) {
+                        const Layer& l = *lp;
+                        for (float& v : hin) v = rnd();
+                        if (cudaMemcpy(in, hin.data(), n_in * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                            cudaMemset(out, 0xa5, 2 * set * 4) != cudaSuccess) {
+                            bad = "a copy failed";
+                            break;
+                        }
+                        const float* fn = ffn ? l.hcf_fn : l.hca_fn;
+                        const float* sc = ffn ? l.hcf_scale : l.hca_scale;
+                        const float* ba = ffn ? l.hcf_base : l.hca_base;
+                        hc_mix(h, fn, H * D, NM, T, -g.eps, a + oM, s);   // (the old path: layer_ernie's as before)
+                        hc_split(a + oM, sc, ba, H, g.sinkhorn, g.hc_eps, T, a + oP, a + oQ, a + oC, s);
+                        hc_mix_split(h, fn, H * D, NM, T, -g.eps, b + oM, cnt, sc, ba, H, g.sinkhorn, g.hc_eps, b + oP,
+                                     b + oQ, b + oC, s);
+                        const bool gates = !ffn && l.n_exp > 0 && l.n_exp <= 1024 && l.gate_w != nullptr &&
+                                           l.gate_w1 != nullptr;
+                        if (gates) {
+                            gemv_f32(l.gate_w, x, l.n_exp, D, T, a + oG, 1024, s);
+                            gemv_f32(l.gate_w1, x, l.n_exp, D, T, a + oG1, 1024, s);
+                            if (!gemv_f32_pair(l.gate_w, l.n_exp, b + oG, l.gate_w1, l.n_exp, b + oG1, x, D, s, T, 1024)) {
+                                bad = "the routers' pair refused";
+                                break;
+                            }
+                        }
+                        if (cudaStreamSynchronize(s) != cudaSuccess ||
+                            cudaMemcpy(back.data(), out, 2 * set * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                            cudaMemcpy(cback.data(), cnt, kWin * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            bad = "a launch or copy failed";
+                            break;
+                        }
+                        const std::string at = " (layer " + std::to_string(l.il) + (ffn ? " FFN" : " attention") + ", " +
+                                               std::to_string(T) + " rows)";
+                        const uint8_t* pa = (const uint8_t*) back.data();
+                        const uint8_t* pb = pa + set * 4;
+                        if (std::memcmp(pa, pb, oG * 4) != 0) {
+                            bad = "HC mix + split differ" + at;
+                            break;
+                        }
+                        if (gates && std::memcmp(pa + oG * 4, pb + oG * 4, (set - oG) * 4) != 0) {
+                            bad = "the routers' pair differs" + at;
+                            break;
+                        }
+                        for (unsigned c : cback)
+                            if (c != 0u) bad = "the mix-split counters not left 0" + at;
+                        ++runs;
+                    }
+            cudaFree(in);
+            cudaFree(out);
+            cudaFree(cnt);
+            if (!bad.empty()) return fail_at(bad);
+            std::fprintf(stderr, "ds4: CUDA%d ERNIE trim check: %d runs on %zu layers byte for byte (HC mix + split; the "
+                                 "routers' pair)\n",
+                         d.id, runs, ls.size());
+        }
+        return true;
     }
     bool ernie_dense(Layer& l, Dev& d, int T, std::string& err) {
         const int D = g.dim, FI = g.inter;
@@ -24818,17 +24975,33 @@ struct Model::Impl {
         Layer& l = member(L0, mi);
         cudaStream_t s = d.st;
         const bool lead = mi == 0, tp = L0.nm > 1;
-        int* const hidx = lead ? h_idx : d.e_hidx;
-        float* const hw = lead ? h_w : d.e_hw;
         const int D = g.dim, E = g.edim(), FF = g.ff, PK = kErniePicks, FFm = tp ? l.ffn : FF;
-        gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
-        gemv_f32(l.gate_w1, d.x, l.n_exp, D, T, d.e_glog1, 1024, s);
-        ernie_route(d.glog, d.e_glog1, 1024, l.gate_bias, l.e_scale, l.n_exp, l.k_exp, g.norm_topk, T, d.e_ridx, d.e_rw, PK,
-                    s);
-        if (!mv(d, {job(l.fc1, d.x, d.e_lat, T, D, E)}, err)) return false;
-        CK(cudaMemcpyAsync(hidx, d.e_ridx, (size_t) T * PK * 4, cudaMemcpyDeviceToHost, s));
-        CK(cudaMemcpyAsync(hw, d.e_rw, (size_t) T * PK * 4, cudaMemcpyDeviceToHost, s));
-        if (lead) CK(cudaMemcpyAsync(h_x, d.e_lat, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
+        // (DS4_ERNIE_TRIM: the picks, weights and latent rows packed, then one copy to the host - the same bytes)
+        const bool tr = ernie_trim && T <= kWin && d.e_pk != nullptr && d.e_hpk != nullptr;
+        int* const ridx = tr ? (int*) d.e_pk : d.e_ridx;
+        float* const rw = tr ? d.e_pk + (size_t) T * PK : d.e_rw;
+        float* const lat = tr ? d.e_pk + (size_t) 2 * T * PK : d.e_lat;
+        int* const hidx = tr ? (int*) d.e_hpk : lead ? h_idx : d.e_hidx;
+        float* const hw = tr ? d.e_hpk + (size_t) T * PK : lead ? h_w : d.e_hw;
+        float* const hx = tr ? d.e_hpk + (size_t) 2 * T * PK : h_x;
+        if (tr && D % 4 == 0 && l.n_exp <= 1024) {   // (DS4_ERNIE_TRIM: the two gates in one launch, each row's bits)
+            if (!gemv_f32_pair(l.gate_w, l.n_exp, d.glog, l.gate_w1, l.n_exp, d.e_glog1, d.x, D, s, T, 1024)) {
+                err = "DS4_ERNIE_TRIM: the routers' pair refused";
+                return false;
+            }
+        } else {
+            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            gemv_f32(l.gate_w1, d.x, l.n_exp, D, T, d.e_glog1, 1024, s);
+        }
+        ernie_route(d.glog, d.e_glog1, 1024, l.gate_bias, l.e_scale, l.n_exp, l.k_exp, g.norm_topk, T, ridx, rw, PK, s);
+        if (!mv(d, {job(l.fc1, d.x, lat, T, D, E)}, err)) return false;
+        if (tr)
+            CK(cudaMemcpyAsync(hidx, ridx, (size_t) T * (2 * PK + (lead ? E : 0)) * 4, cudaMemcpyDeviceToHost, s));
+        else {
+            CK(cudaMemcpyAsync(hidx, ridx, (size_t) T * PK * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(hw, rw, (size_t) T * PK * 4, cudaMemcpyDeviceToHost, s));
+            if (lead) CK(cudaMemcpyAsync(hx, lat, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
+        }
         CK(cudaEventRecord(d.ev, s));
         if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
         situ_mul(d.sg, d.su, (size_t) T * FF, g.situ_b, g.situ_l, d.sh, s);
@@ -24899,11 +25072,11 @@ struct Model::Impl {
                 continue;
             } else if (rx_on && L0.rx_slot[(size_t) e] >= 0 && rx_sl.size() < 16) {
                 rx_sl.push_back((uint32_t) l.rx_slot[(size_t) e]);
-                rx_w.push_back(h_w[pe[0].second]);   // (T == 1: token 0's pick)
+                rx_w.push_back(hw[pe[0].second]);   // (T == 1: token 0's pick)
                 rx_e.push_back(e);
             } else if (rx_win && L0.rx_slot[(size_t) e] >= 0 && rx_room(pe)) {
                 for (const auto& tp : pe) {
-                    rxw.push_back({e, tp.first, h_w[tp.first * PK + tp.second], (uint32_t) l.rx_slot[(size_t) e]});
+                    rxw.push_back({e, tp.first, hw[tp.first * PK + tp.second], (uint32_t) l.rx_slot[(size_t) e]});
                     ++rxw_n[tp.first];
                 }
             } else
@@ -24914,7 +25087,7 @@ struct Model::Impl {
                     en.n = (int) std::min<size_t>(kc::kExl3CpuMaxN, pe.size() - a);
                     for (int i = 0; i < en.n; ++i) {
                         en.tok[i] = pe[a + (size_t) i].first;
-                        cpu_rows.push_back({en.tok[i], h_w[en.tok[i] * PK + pe[a + (size_t) i].second]});
+                        cpu_rows.push_back({en.tok[i], hw[en.tok[i] * PK + pe[a + (size_t) i].second]});
                     }
                     nslots += en.n;
                     ents.push_back(en);
@@ -24948,7 +25121,7 @@ struct Model::Impl {
                 j.w[i] = rx_w[i];
             }
             j.rows = 0;
-            j.x = h_x;
+            j.x = hx;
             rx_tick = rx_req.load(std::memory_order_relaxed) + 1;
             rx_req.store(rx_tick, std::memory_order_release);
             rx_req.notify_one();
@@ -24969,7 +25142,7 @@ struct Model::Impl {
                         ++j.cnt[t];
                     }
             }
-            j.x = h_x;
+            j.x = hx;
             rx_tick = rx_req.load(std::memory_order_relaxed) + 1;
             rx_req.store(rx_tick, std::memory_order_release);
             rx_req.notify_one();
@@ -24980,7 +25153,7 @@ struct Model::Impl {
             st.cpu_experts += nslots;
         }
         if (nrows > 0) {
-            ernie_gather(d.e_lat, ga, nrows, E, d.e_xe, s);
+            ernie_gather(lat, ga, nrows, E, d.e_xe, s);
             // (a TP member's part of a VRAM expert: its slot's FFN rows / columns, laid out as its hlay)
             //  (job() keeps a pointer to its Mat: these live in tm until the GEMVs are launched)
             std::vector<x3::Mat> tm(tp ? vex.size() * 3 : 0);
@@ -25025,7 +25198,7 @@ struct Model::Impl {
                     n += ents[a].n;
                     ++a;
                 }
-                cpu_experts(l, h_x, part, (size_t) E);
+                cpu_experts(l, hx, part, (size_t) E);
                 for (int sl = 0; sl < n; ++sl) {
                     float* o = h_part + (size_t) cpu_rows[(size_t) (base + sl)].first * E;
                     const float wv = cpu_rows[(size_t) (base + sl)].second;
@@ -25061,7 +25234,7 @@ struct Model::Impl {
                         std::vector<Ent> part(late.begin() + (std::ptrdiff_t) a,
                                               late.begin() + (std::ptrdiff_t) std::min(late.size(), a + (size_t) kSlots));
                         for (Ent& en : part) en.slot0 -= (int) a;
-                        cpu_experts(l, h_x, part, (size_t) E);
+                        cpu_experts(l, hx, part, (size_t) E);
                         for (int sl = 0; sl < (int) part.size(); ++sl) {
                             const auto& cr = cpu_rows[(size_t) base + a + (size_t) sl];
                             const float* y = c_yd.data() + (size_t) sl * E;
@@ -25106,8 +25279,15 @@ struct Model::Impl {
         }
         prof_mark(d, 0);   // (DS4_PROF, local: ERNIE's decode by stage as DeepSeek's)
         // the attention: this block's pre / post / comb from the streams (the RMS's epsilon outside the root: -eps)
-        hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
-        hc_split(d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, d.a_pre, d.a_post, d.a_comb, s);
+        // (DS4_ERNIE_TRIM: the mix and the split in one launch - the block that ends a row's mixes runs its split)
+        const bool ms = ernie_trim && T <= kWin && (2 + H) * H <= 32 && H <= 8;
+        if (ms)
+            hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, d.hc_cnt, l.hca_scale, l.hca_base, H,
+                         g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
+        else {
+            hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
+            hc_split(d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, d.a_pre, d.a_post, d.a_comb, s);
+        }
         hc_pre_norm(d.h, d.a_pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         if (!(l.mla ? ernie_mla(L0, mi, d, p0, T, err) : ernie_hca(L0, mi, d, p0, T, wp, err))) return false;
         if (L0.nm > 1) allreduce(d.ao, T * D, groups[(size_t) L0.grp].ar, mi, ++d.ar_seq, d.xcnt, s);
@@ -25116,8 +25296,13 @@ struct Model::Impl {
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         prof_mark(d, 1);
         // the FFN
-        hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
-        hc_split(d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, d.f_pre, d.f_post, d.f_comb, s);
+        if (ms)
+            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, d.hc_cnt, l.hcf_scale, l.hcf_base, H,
+                         g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+        else {
+            hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
+            hc_split(d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, d.f_pre, d.f_post, d.f_comb, s);
+        }
         hc_pre_norm(d.h, d.f_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
         if (!(l.n_exp == 0 ? ernie_dense(l, d, T, err) : ernie_moe(L0, mi, d, T, err))) return false;
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
