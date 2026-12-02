@@ -11113,7 +11113,8 @@ struct Model::Impl {
             }
             if (rows == 0) continue;
             wrote = true;
-            if (!mla_slot(l, const_cast<uint8_t*>(data) + off, (size_t) rows, false, err)) return false;
+            for (int m = 0; m < l.nm; ++m)   // (local, ERNIE TP: every member's copy, as the rings' - its heads read them)
+                if (!mla_slot(member(l, m), const_cast<uint8_t*>(data) + off, (size_t) rows, false, err)) return false;
             off += (size_t) rows * mla_row_b();
         }
         for (const Src& s : srcs) {
