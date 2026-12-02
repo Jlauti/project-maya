@@ -1587,7 +1587,7 @@ struct Model::Impl {
     int rx_tier = 0;
     float rx_margin = 1.25f, rx_bonus = 1.0f;
     bool rx_has(const Layer& l, int e) const { return !rx_dead && !l.rx_slot.empty() && l.rx_slot[(size_t) e] >= 0; }
-    bool rx_owned(const Layer& l, int e) const { return rx_excl && !rx_tier && rx_has(l, e); }
+    bool rx_owned(const Layer& l, int e) const { return rx_excl && rx_tier != 1 && rx_has(l, e); }
     // (local) DS4_DSPARK_T=n: the DSpark block's rows, 1 .. the pack's dspark_block_size - n drafts a round (row 0 the
     // last token, the others the noise token).  Fewer rows, less drafter work a round: each row runs every block's
     // routed experts (ERNIE: 10 of 512, on the CPU lane under DS4_DRAFT_VRAM=0).  The block's rows attend to each
@@ -4238,7 +4238,8 @@ struct Model::Impl {
                                  "one copy of the picks, the MLA row counts pinned)\n",
                          ernie_trim ? "on" : "off", ernie_trim ? 1 : 0);
         if (const char* v = ds4_env("DS4_RX_TIER")) {   // (local, MAYA_DS4_RX_TIER)
-            rx_tier = std::atoi(v) != 0 ? 1 : 0;
+            rx_tier = std::clamp(std::atoi(v), 0, 2);   // (2: refreshes only - the XTX cache leaves the helper's be)
+            rx_refills_max = std::max(1, (int) env_f("DS4_RX_REFILLS", 8.0f));
             rx_margin = env_f("DS4_RX_MARGIN", 1.25f);
             rx_bonus = env_f("DS4_RX_BONUS", 1.0f);
         }
@@ -24390,46 +24391,60 @@ struct Model::Impl {
     int rx_dev = -1, rx_held = 0;
     size_t rx_pool_bytes = 0;
     bool rx_v3 = false;   // (local: the library has upload_slot - DS4_RX_TIER)
-    // (DS4_RX_TIER) each pool's slots: (layer, expert); (-1, -1) free, (-3, -3) a refill under way, (-2, -2) lost
+    // (DS4_RX_TIER) each pool's slots: (layer, expert); (-1, -1) free, (-3, -3) a refill queued, (-2, -2) lost.  An
+    // expert queued for a refill has rx_slot kRxQueued until it lands
+    static constexpr int kRxQueued = -5;
     struct RxPool {
         std::vector<std::pair<int, int>> mem;
         std::vector<int> layers;   // (the layers whose experts it holds: their layout)
     };
     std::vector<RxPool> rx_pools;
     struct RxUp {
-        int pool = -1, slot = -1, il = -1, e = -1;
+        int pool = -1, slot = -1, il = -1, e = -1, ram = -1;   // (ram: its RAM-tier slot when queued; -1: the file)
         bool ok = false;
         double ms = 0;
-        char msg[256];
+        char msg[160];
     };
-    RxUp rx_up;
-    bool rx_up_busy = false;
-    std::atomic<int> rx_up_req{0}, rx_up_done{0};
+    std::mutex rx_qmu;
+    std::condition_variable rx_qcv;
+    std::deque<RxUp> rx_qin;
+    std::vector<RxUp> rx_qout;
+    bool rx_qquit = false;
+    int rx_queued = 0, rx_refills_max = 8;   // (queued or under way, the main thread's count; DS4_RX_REFILLS)
+    size_t rx_rr = 0;
     std::thread rx_up_th;
     std::vector<uint8_t> rx_up_file, rx_up_blob;
-    int64_t rx_promoted = 0, rx_backfills = 0, rx_refreshes = 0, rx_ups = 0, rx_up_fails = 0, rx_tier_tok = 0;
+    int64_t rx_promoted = 0, rx_backfills = 0, rx_refreshes = 0, rx_ups = 0, rx_up_fails = 0, rx_stale = 0,
+            rx_tier_tok = 0;
     double rx_up_ms = 0;
-    void rx_up_loop() {   // (one refill at a time: the expert from the model file, as the movers read, then upload_slot)
-        int seen = 0;
+    void rx_up_loop() {   // (the refills in order: the expert from its RAM-tier copy as read_mx, else the file)
         for (;;) {
-            rx_up_req.wait(seen, std::memory_order_acquire);
-            const int r = rx_up_req.load(std::memory_order_acquire);
-            if (r < 0) return;
-            if (r == seen) continue;
-            seen = r;
-            RxUp& u = rx_up;
+            RxUp u;
+            {
+                std::unique_lock<std::mutex> lk(rx_qmu);
+                rx_qcv.wait(lk, [&] { return rx_qquit || !rx_qin.empty(); });
+                if (rx_qquit) return;
+                u = rx_qin.front();
+                rx_qin.pop_front();
+            }
             const double t0 = now_ms();
             const Layer& l = L[(size_t) u.il];
             u.msg[0] = 0;
-            size_t pb[3], tot = 0, need = 0;
+            size_t pb[3], tot = 0, need = (size_t) l.blob;
             for (int k = 0; k < 3; ++k) {
                 tot += (pb[k] = mx_part_bytes(l, k));
                 need = std::max(need, (size_t) l.lay.trellis[k] + pb[k]);
             }
             rx_up_file.resize(need);
             rx_up_blob.resize(tot);
-            u.ok = read_mx_file(l, u.e, rx_up_file.data());
-            if (!u.ok) std::snprintf(u.msg, sizeof u.msg, "reading layer %d expert %d failed", u.il, u.e);
+            if (u.ram >= 0) {   // (a slot that changes only after the expert reaches the XTX: the landing checks)
+                if (copy_mode) ram_to_blob(l, u.ram, rx_up_file.data());
+                else std::memcpy(rx_up_file.data(), ram_slots[(size_t) u.ram], (size_t) l.blob);
+                u.ok = true;
+            } else {
+                u.ok = read_mx_file(l, u.e, rx_up_file.data());
+                if (!u.ok) std::snprintf(u.msg, sizeof u.msg, "reading layer %d expert %d failed", u.il, u.e);
+            }
             if (u.ok) {
                 size_t o = 0;
                 for (int k = 0; k < 3; ++k) {
@@ -24440,7 +24455,8 @@ struct Model::Impl {
                                            sizeof u.msg) == 0;
             }
             u.ms = now_ms() - t0;
-            rx_up_done.store(r, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(rx_qmu);
+            rx_qout.push_back(u);
         }
     }
     void rx_release(Layer& l, int e, bool promoted) {   // (between windows) expert e off the helper, its slot free
@@ -24450,34 +24466,114 @@ struct Model::Impl {
         --rx_held;
         if (promoted) ++rx_promoted;
     }
-    void rx_start_up(int pool, int sl, int il, int e) {
-        RxUp& u = rx_up;
+    void rx_queue(int pool, int sl, Layer& l, int e) {
+        RxUp u;
         u.pool = pool;
         u.slot = sl;
-        u.il = il;
+        u.il = l.il;
         u.e = e;
+        u.ram = l.ram.empty() ? -1 : l.ram[(size_t) e];
         rx_pools[(size_t) pool].mem[(size_t) sl] = {-3, -3};
-        rx_up_busy = true;
-        rx_up_req.fetch_add(1, std::memory_order_release);
-        rx_up_req.notify_one();
+        l.rx_slot[(size_t) e] = kRxQueued;
+        ++rx_queued;
+        {
+            std::lock_guard<std::mutex> lk(rx_qmu);
+            rx_qin.push_back(u);
+        }
+        rx_qcv.notify_one();
     }
-    // (between windows) the refill that landed into the tables; then, idle, one pool's free slot refilled with its
-    // layers' hottest CPU-lane-only expert, else its coldest expert swapped for a much hotter one
+    // (pool pi) up to `room` refills: its free slots take its layers' hottest CPU-lane-only experts, then its coldest
+    // experts give way to hotter ones (DS4_RX_MARGIN x heat + DS4_RX_BONUS); returns how many it queued
+    int rx_plan(size_t pi, int room) {
+        RxPool& p = rx_pools[pi];
+        std::vector<int> fr;
+        std::vector<std::pair<float, int>> occ;   // (heat, slot)
+        for (size_t sl = 0; sl < p.mem.size(); ++sl) {
+            const auto [il, e] = p.mem[sl];
+            if (il == -1) {
+                fr.push_back((int) sl);
+                continue;
+            }
+            if (il < 0) continue;
+            Layer& l = L[(size_t) il];
+            if (l.slot[(size_t) e] >= 0) {   // (in the XTX: a swap's or a recent slot's - free it)
+                rx_release(l, e, true);
+                fr.push_back((int) sl);
+                continue;
+            }
+            occ.push_back({l.heat[(size_t) e], (int) sl});
+        }
+        std::vector<std::tuple<float, int, int>> hot;   // (heat, layer, expert): the `room` hottest, unordered
+        const auto hotter = [](const std::tuple<float, int, int>& x, const std::tuple<float, int, int>& y) {
+            return std::get<0>(x) > std::get<0>(y);
+        };
+        float floor = 0.0f;
+        for (int il : p.layers) {
+            const Layer& l = L[(size_t) il];
+            for (int e = 0; e < l.n_exp; ++e) {
+                const float h = l.heat[(size_t) e];
+                if (h <= floor || l.slot[(size_t) e] >= 0 || l.rx_slot[(size_t) e] != -1 ||
+                    (l.swap_pending && e == l.sw_in))
+                    continue;
+                bool filling = false;   // (only for a hotter one: a few a scan)
+                for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
+                if (filling) continue;
+                hot.emplace_back(h, il, e);
+                if ((int) hot.size() > room) {
+                    std::sort(hot.begin(), hot.end(), hotter);
+                    hot.pop_back();
+                    floor = std::get<0>(hot.back());
+                }
+            }
+        }
+        std::sort(hot.begin(), hot.end(), hotter);
+        const size_t nc = std::min(occ.size(), (size_t) room);
+        std::partial_sort(occ.begin(), occ.begin() + (ptrdiff_t) nc, occ.end());
+        int n = 0;
+        size_t fi = 0, oi = 0;
+        for (const auto& [h, il, e] : hot) {
+            if (n >= room) break;
+            Layer& l = L[(size_t) il];
+            if (fi < fr.size()) {
+                rx_queue((int) pi, fr[fi++], l, e);
+                ++rx_backfills;
+                ++n;
+            } else if (oi < nc && h > occ[oi].first * rx_margin + rx_bonus) {
+                const auto [ci, ce] = p.mem[(size_t) occ[oi].second];
+                rx_release(L[(size_t) ci], ce, false);
+                rx_queue((int) pi, occ[oi].second, l, e);
+                ++oi;
+                ++rx_refreshes;
+                ++n;
+            } else {
+                break;
+            }
+        }
+        return n;
+    }
+    // (between windows) the refills that landed into the tables; then, with the queue at most half full, more
     void rx_tier_tick(int T) {
         if (!rx_tier || rx_dead || rx_pools.empty()) return;
-        if (rx_up_busy && rx_up_done.load(std::memory_order_acquire) == rx_up_req.load(std::memory_order_acquire)) {
-            rx_up_busy = false;
-            const RxUp& u = rx_up;
+        std::vector<RxUp> done;
+        {
+            std::lock_guard<std::mutex> lk(rx_qmu);
+            done.swap(rx_qout);
+        }
+        for (const RxUp& u : done) {
+            --rx_queued;
             ++rx_ups;
             rx_up_ms += u.ms;
             Layer& l = L[(size_t) u.il];
             std::pair<int, int>& m = rx_pools[(size_t) u.pool].mem[(size_t) u.slot];
+            l.rx_slot[(size_t) u.e] = -1;
             if (!u.ok) {
                 ++rx_up_fails;
                 m = {-2, -2};
                 std::fprintf(stderr, "ds4: DS4_RX_TIER: refill of a helper slot: %s - the slot stays empty\n", u.msg);
-            } else if (l.slot[(size_t) u.e] >= 0 || l.rx_slot[(size_t) u.e] >= 0) {
-                m = {-1, -1};   // (the XTX took it meanwhile)
+            } else if (l.slot[(size_t) u.e] >= 0 ||
+                       (u.ram >= 0 && (l.ram.empty() || l.ram[(size_t) u.e] != u.ram))) {
+                ++rx_stale;   // (the XTX took it meanwhile, or its RAM copy moved: the slot free again)
+                m = {-1, -1};
             } else {
                 l.rx_slot[(size_t) u.e] = u.slot;
                 m = {u.il, u.e};
@@ -24488,65 +24584,16 @@ struct Model::Impl {
         if (rx_tier_tok >= 512) {
             rx_tier_tok = 0;
             std::fprintf(stderr, "ds4: DS4_RX_TIER: %lld to the XTX, %lld backfills, %lld refreshes; %lld refills "
-                                 "(%.1f ms each, %lld failed); the helper holds %d\n", (long long) rx_promoted,
-                         (long long) rx_backfills, (long long) rx_refreshes, (long long) rx_ups,
-                         rx_ups ? rx_up_ms / (double) rx_ups : 0.0, (long long) rx_up_fails, rx_held);
+                                 "(%.1f ms each, %lld stale, %lld failed, %d queued); the helper holds %d\n",
+                         (long long) rx_promoted, (long long) rx_backfills, (long long) rx_refreshes, (long long) rx_ups,
+                         rx_ups ? rx_up_ms / (double) rx_ups : 0.0, (long long) rx_stale, (long long) rx_up_fails,
+                         rx_queued, rx_held);
             st.helper_held = rx_held;
         }
-        if (rx_up_busy) return;
-        for (size_t pi = 0; pi < rx_pools.size(); ++pi) {
-            RxPool& p = rx_pools[pi];
-            int fs = -1, cs = -1;
-            float ch = 0.0f;
-            for (size_t sl = 0; sl < p.mem.size(); ++sl) {
-                const auto [il, e] = p.mem[sl];
-                if (il == -1) {
-                    if (fs < 0) fs = (int) sl;
-                    continue;
-                }
-                if (il < 0) continue;
-                Layer& l = L[(size_t) il];
-                if (l.slot[(size_t) e] >= 0) {   // (in the XTX by another way - a recent slot's fill: free it)
-                    rx_release(l, e, true);
-                    if (fs < 0) fs = (int) sl;
-                    continue;
-                }
-                const float h = l.heat[(size_t) e];
-                if (cs < 0 || h < ch) {
-                    cs = (int) sl;
-                    ch = h;
-                }
-            }
-            int hi = -1, he = -1;
-            float hh = 0.0f;
-            for (int il : p.layers) {
-                const Layer& l = L[(size_t) il];
-                for (int e = 0; e < l.n_exp; ++e) {
-                    if (l.heat[(size_t) e] <= hh || l.slot[(size_t) e] >= 0 || l.rx_slot[(size_t) e] >= 0 ||
-                        (l.swap_pending && e == l.sw_in))
-                        continue;
-                    bool filling = false;   // (only for a hotter one: a few a scan)
-                    for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
-                    if (filling) continue;
-                    hh = l.heat[(size_t) e];
-                    hi = il;
-                    he = e;
-                }
-            }
-            if (hi < 0) continue;
-            if (fs >= 0) {
-                ++rx_backfills;
-                rx_start_up((int) pi, fs, hi, he);
-                return;
-            }
-            if (cs >= 0 && hh > ch * rx_margin + rx_bonus) {
-                const auto [ci, ce] = p.mem[(size_t) cs];
-                rx_release(L[(size_t) ci], ce, false);
-                ++rx_refreshes;
-                rx_start_up((int) pi, cs, hi, he);
-                return;
-            }
-        }
+        if (rx_queued > rx_refills_max / 2) return;
+        int room = rx_refills_max - rx_queued;
+        for (size_t k = 0; k < rx_pools.size() && room > 0; ++k) room -= rx_plan((rx_rr + k) % rx_pools.size(), room);
+        rx_rr = (rx_rr + 1) % rx_pools.size();
     }
     int64_t rx_experts = 0;
     double rx_wait_ms = 0;
@@ -24708,8 +24755,11 @@ struct Model::Impl {
         if (!rx_ctx.empty()) {
             rx_th = std::thread([this] { rx_loop(); });
             rx_stop.f = [this] {
-                rx_up_req.store(-1, std::memory_order_release);   // (DS4_RX_TIER's refills first)
-                rx_up_req.notify_one();
+                {   // (DS4_RX_TIER's refills first)
+                    std::lock_guard<std::mutex> lk(rx_qmu);
+                    rx_qquit = true;
+                }
+                rx_qcv.notify_one();
                 if (rx_up_th.joinable()) rx_up_th.join();
                 rx_req.store(-1, std::memory_order_release);
                 rx_req.notify_one();
@@ -24728,8 +24778,11 @@ struct Model::Impl {
                 if (!L[il].mtp && L[il].rx_ctx >= 0 && !L[il].rx_slot.empty())
                     rx_pools[(size_t) L[il].rx_ctx].layers.push_back((int) il);
             rx_up_th = std::thread([this] { rx_up_loop(); });
-            std::fprintf(stderr, "ds4: DS4_RX_TIER: the helper's experts follow use - the XTX's take leaves it, a hotter "
-                                 "CPU-lane expert takes the coldest (margin %.2f, bonus %.1f)\n", rx_margin, rx_bonus);
+            std::fprintf(stderr, "ds4: DS4_RX_TIER=%d: the helper's experts follow use - %s; a hotter CPU-lane expert "
+                                 "takes the coldest (margin %.2f, bonus %.1f), %d refills queued at most\n", rx_tier,
+                         rx_tier == 1 ? "the XTX cache may take them, freeing their slots"
+                                      : "kept out of the XTX cache (DS4_RX_EXCL's rule)",
+                         rx_margin, rx_bonus, rx_refills_max);
         } else if (rx_tier) {
             rx_tier = 0;
         }
