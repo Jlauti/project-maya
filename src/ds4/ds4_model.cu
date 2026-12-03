@@ -10316,13 +10316,33 @@ struct Model::Impl {
         int slots = 0;
         float *g = nullptr, *u = nullptr, *h = nullptr;
         bool failed = false;
+        long long n_exp = 0, n_rows = 0, n_calls = 0, n_cpu = 0;
     };
-    std::map<int, XsDev> xs_dev;
-    long long xs_n_exp = 0, xs_n_rows = 0, xs_n_calls = 0, xs_n_cpu = 0;
+    XsDev xs_dev[16];   // (by device id: the TP members' threads side by side)
+    static bool xs_tp() {
+        static const bool f = [] {
+            const char* v = std::getenv("DS4_ERNIE_XS_TP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return f;
+    }
+    // DS4_ERNIE_XS=auto: as many as shorten the layer - the next expert streamed while max(the lane's rows left x
+    // DS4_ERNIE_XS_ROW_US, a link's copies x DS4_ERNIE_XS_DMA_US) still drops
+    static bool xs_auto() {
+        static const bool f = [] {
+            const char* v = std::getenv("DS4_ERNIE_XS");
+            return v != nullptr && v[0] == 'a';
+        }();
+        return f;
+    }
+    static double xs_env_us(const char* name, double def) {
+        const char* v = std::getenv(name);
+        return v != nullptr && std::atof(v) > 0.0 ? std::atof(v) : def;
+    }
     static double xs_frac() {
         static const double f = [] {
             const char* v = std::getenv("DS4_ERNIE_XS");
-            return v != nullptr ? std::max(0.0, std::min(1.0, std::atof(v))) : 0.0;
+            return v != nullptr ? (v[0] == 'a' ? 1.0 : std::max(0.0, std::min(1.0, std::atof(v)))) : 0.0;
         }();
         return f;
     }
@@ -10335,6 +10355,7 @@ struct Model::Impl {
     }
     // the device's lane, allocated at its first use (nullptr: it could not be - streaming off there, said once)
     XsDev* xs_get(Dev& d) {
+        if (d.id < 0 || d.id >= 16) return nullptr;
         XsDev& x = xs_dev[d.id];
         if (x.failed) return nullptr;
         if (x.stage != nullptr) return &x;
@@ -25431,24 +25452,51 @@ struct Model::Impl {
         std::vector<char> xs_pick;
         std::vector<int> xs_e, xs_row0, xs_n;
         XsDev* xs = nullptr;
-        if (lead && !L0.mtp && xs_frac() > 0.0 && copy_mode && cp_dma && NH == 1 && !l.ram.empty()) {
-            const bool rx_any = rx_on || rx_win;
+        const bool xs_all = tp && xs_tp();   // (DS4_ERNIE_XS_TP=1: every member streams its turn of the list)
+        if ((lead || xs_all) && !L0.mtp && xs_frac() > 0.0 && copy_mode && cp_dma && NH == 1 && !L0.ram.empty()) {
+            const bool rx_any = xs_all || rx_on || rx_win;
             std::vector<std::pair<int, int>> cand;   // (rows, expert)
             for (int e = 0; e < l.n_exp; ++e) {
                 const auto& pe = per[(size_t) e];
-                if (pe.empty() || L0.slot[(size_t) e] >= 0 || l.ram[(size_t) e] < 0) continue;
+                if (pe.empty() || L0.slot[(size_t) e] >= 0 || L0.ram[(size_t) e] < 0) continue;
                 if (rx_any && (size_t) e < L0.rx_slot.size() && L0.rx_slot[(size_t) e] >= 0) continue;
                 cand.push_back({(int) pe.size(), e});
             }
-            int ns = std::min(xs_cap(), (int) std::floor((double) cand.size() * xs_frac() + 0.5));
-            if (ns > 0 && (xs = xs_get(d)) != nullptr) {
-                ns = std::min(ns, xs->slots);
-                std::stable_sort(cand.begin(), cand.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
-                    return a.first > b.first || (a.first == b.first && a.second < b.second);
-                });
+            const int nmx = xs_all ? L0.nm : 1;
+            std::stable_sort(cand.begin(), cand.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            int ns = std::min(xs_cap() * nmx, (int) std::floor((double) cand.size() * xs_frac() + 0.5));
+            if (xs_auto()) {
+                static const double row_us = xs_env_us("DS4_ERNIE_XS_ROW_US", 80.0),
+                                    dma_us = xs_env_us("DS4_ERNIE_XS_DMA_US", 240.0);
+                double cpu = 0.0;
+                for (const auto& c : cand) cpu += (double) c.first * row_us;
+                double best = cpu;
+                ns = 0;
+                while (ns < (int) cand.size() && ns < xs_cap() * nmx) {
+                    const double cpu2 = cpu - (double) cand[(size_t) ns].first * row_us,
+                                 t2 = std::max(cpu2, (double) ((ns + nmx) / nmx) * dma_us);
+                    if (t2 >= best) break;
+                    best = t2;
+                    cpu = cpu2;
+                    ++ns;
+                }
+            }
+            if (ns > 0) {
+                xs = xs_get(d);
+                if (xs == nullptr) {
+                    if (xs_all) {   // (the members must agree on the streamed experts)
+                        err = "DS4_ERNIE_XS_TP: CUDA" + std::to_string(d.id) + "'s staging could not be had";
+                        return false;
+                    }
+                    ns = 0;
+                }
+            }
+            if (ns > 0) {
                 xs_pick.assign((size_t) l.n_exp, 0);
-                for (int i = 0; i < ns; ++i) xs_pick[(size_t) cand[(size_t) i].second] = 1;
-                xs_n_cpu += (long long) cand.size() - ns;
+                for (int i = 0; i < ns; ++i) xs_pick[(size_t) cand[(size_t) i].second] = (char) (1 + i % nmx);
+                if (lead) xs->n_cpu += (long long) cand.size() - ns;
             }
         }
         for (int e = 0; e < l.n_exp; ++e) {
@@ -25458,6 +25506,19 @@ struct Model::Impl {
                 vex.push_back(e);
                 vrow0.push_back(nrows);
                 vn.push_back((int) pe.size());
+                for (const auto& tp : pe) {
+                    const int t = tp.first;
+                    ga.src[nrows] = t;
+                    cm.row[t][cm.n[t]] = nrows;
+                    cm.w[t][cm.n[t]] = hw[t * PK + tp.second];
+                    ++cm.n[t];
+                    ++nrows;
+                }
+            } else if (!xs_pick.empty() && xs_pick[(size_t) e]) {   // (DS4_ERNIE_XS: streamed whole - its member's rows)
+                if (xs_pick[(size_t) e] != 1 + mi) continue;
+                xs_e.push_back(e);
+                xs_row0.push_back(nrows);
+                xs_n.push_back((int) pe.size());
                 for (const auto& tp : pe) {
                     const int t = tp.first;
                     ga.src[nrows] = t;
@@ -25476,18 +25537,6 @@ struct Model::Impl {
                 for (const auto& tp : pe) {
                     rxw.push_back({e, tp.first, hw[tp.first * PK + tp.second], (uint32_t) l.rx_slot[(size_t) e]});
                     ++rxw_n[tp.first];
-                }
-            } else if (!xs_pick.empty() && xs_pick[(size_t) e]) {   // (DS4_ERNIE_XS: streamed whole, the lead's rows)
-                xs_e.push_back(e);
-                xs_row0.push_back(nrows);
-                xs_n.push_back((int) pe.size());
-                for (const auto& tp : pe) {
-                    const int t = tp.first;
-                    ga.src[nrows] = t;
-                    cm.row[t][cm.n[t]] = nrows;
-                    cm.w[t][cm.n[t]] = hw[t * PK + tp.second];
-                    ++cm.n[t];
-                    ++nrows;
                 }
             } else
                 for (size_t a = 0; a < pe.size(); a += kc::kExl3CpuMaxN) {
@@ -25565,7 +25614,7 @@ struct Model::Impl {
         if (!xs_e.empty()) {   // (DS4_ERNIE_XS: the copies first, on their own stream - the staging's last readers ran
                                //  before this layer's route in d.st, which the host has waited for)
             for (size_t i = 0; i < xs_e.size(); ++i)
-                if (!flow_copy_parts(l, l.ram[(size_t) xs_e[i]], xs->stage + i * xs->slot_b, xs->cs)) {
+                if (!flow_copy_parts(L0, L0.ram[(size_t) xs_e[i]], xs->stage + i * xs->slot_b, xs->cs)) {
                     err = "DS4_ERNIE_XS: a copy was refused";
                     return false;
                 }
@@ -25609,9 +25658,9 @@ struct Model::Impl {
             for (size_t i = 0; i < xs_e.size(); ++i)
                 for (int r = 0; r < 3; ++r) {
                     x3::Mat& m = xm[i * 3 + (size_t) r];
-                    m.gg_type = gg::expert_type(l.lay, r);
+                    m.gg_type = gg::expert_type(L0.lay, r);
                     m.fmt = m.gg_type == gg::kTypeMXFP4 ? gg::kFmtMXFP4 : gg::kFmtGG;
-                    m.raw = xs->stage + i * xs->slot_b + l.lay.trellis[r];
+                    m.raw = xs->stage + i * xs->slot_b + L0.lay.trellis[r];
                     m.k = r < 2 ? E : FF;
                     m.n = r < 2 ? FF : E;
                 }
@@ -25629,13 +25678,13 @@ struct Model::Impl {
                 j.push_back(job(xm[i * 3 + 2], xs->h + (size_t) xs_row0[i] * FF, d.e_ed + (size_t) xs_row0[i] * E, xs_n[i],
                                 FF, E));
             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
-            xs_n_exp += (long long) xs_e.size();
-            for (int n : xs_n) xs_n_rows += n;
-            if (++xs_n_calls % 16384 == 0)
-                std::fprintf(stderr, "ds4: DS4_ERNIE_XS: %lld experts streamed in %lld layer calls (%.2f a call, %.2f rows "
-                                     "each); %lld candidates left on the CPU lane\n",
-                             xs_n_exp, xs_n_calls, (double) xs_n_exp / (double) xs_n_calls,
-                             (double) xs_n_rows / (double) xs_n_exp, xs_n_cpu);
+            xs->n_exp += (long long) xs_e.size();
+            for (int n : xs_n) xs->n_rows += n;
+            if (++xs->n_calls % 16384 == 0)
+                std::fprintf(stderr, "ds4: DS4_ERNIE_XS: CUDA%d streamed %lld experts in %lld layer calls (%.2f a call, "
+                                     "%.2f rows each); %lld candidates left on the CPU lane\n",
+                             d.id, xs->n_exp, xs->n_calls, (double) xs->n_exp / (double) xs->n_calls,
+                             (double) xs->n_rows / (double) xs->n_exp, xs->n_cpu);
         }
         prof_mark(d, 3);
         if (!ents.empty() || rx_go) {
