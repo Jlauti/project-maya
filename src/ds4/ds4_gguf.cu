@@ -2172,11 +2172,21 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         else pdl_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     }
 }
+// DS4_F8_NC5 (local, ledger (ac)): 5 columns of FP8 (DSpark's 4-draft windows) in the 5-column instance of the fast
+// kernels - the 8-column one's registers and LDS held back its occupancy; the same bits.  =0: the 8-column one.
+bool f8_nc5() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_F8_NC5");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
 void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cudaStream_t s) {
     if (nj == 0) return;
     if (max_c <= 1) mv_launch<1>(f, J, nj, max_n, vec, s);
     else if (max_c <= 2) mv_launch<2>(f, J, nj, max_n, vec, s);
     else if (max_c <= 4) mv_launch<4>(f, J, nj, max_n, vec, s);
+    else if (max_c == 5 && f == 3 && f8_nc5() && f8_new_dev()) f8_new_launch<5>(J, nj, max_n, s);
     else if (max_c <= 8) mv_launch<8>(f, J, nj, max_n, vec, s);
     else mv_launch<16>(f, J, nj, max_n, vec, s);
 }
