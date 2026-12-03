@@ -10306,6 +10306,63 @@ struct Model::Impl {
     // tp 8 (orcarouter's Mix-256G), the 72 readers ~33 GB/s together, the prompt's limit (nsys: each member's thread
     // staging ~20 of 38 s).  All or none (DS4_COPY_PIN=0: none - the staging, as before); zc_pin's chunks count
     bool cp_dma = false;
+    // (local, DS4_ERNIE_XS) the lead's PCIe stream lane in ERNIE's decode (ernie_moe): per device a copy stream, its
+    // event, the staging slots (whole experts as l.lay lays them out) and the streamed rows' gate / up / h
+    struct XsDev {
+        cudaStream_t cs = nullptr;
+        cudaEvent_t ev = nullptr;
+        uint8_t* stage = nullptr;
+        size_t slot_b = 0;
+        int slots = 0;
+        float *g = nullptr, *u = nullptr, *h = nullptr;
+        bool failed = false;
+    };
+    std::map<int, XsDev> xs_dev;
+    long long xs_n_exp = 0, xs_n_rows = 0, xs_n_calls = 0, xs_n_cpu = 0;
+    static double xs_frac() {
+        static const double f = [] {
+            const char* v = std::getenv("DS4_ERNIE_XS");
+            return v != nullptr ? std::max(0.0, std::min(1.0, std::atof(v))) : 0.0;
+        }();
+        return f;
+    }
+    static int xs_cap() {
+        static const int c = [] {
+            const char* v = std::getenv("DS4_ERNIE_XS_MAX");
+            return v != nullptr ? std::max(1, std::min(32, std::atoi(v))) : 6;
+        }();
+        return c;
+    }
+    // the device's lane, allocated at its first use (nullptr: it could not be - streaming off there, said once)
+    XsDev* xs_get(Dev& d) {
+        XsDev& x = xs_dev[d.id];
+        if (x.failed) return nullptr;
+        if (x.stage != nullptr) return &x;
+        size_t mb = 0;
+        for (const Layer& y : L)
+            if (!y.mtp) mb = std::max(mb, align256(y.blob));
+        const size_t EP = (size_t) kWin * kErniePicks * (size_t) g.ff * sizeof(float);
+        x.slots = xs_cap();
+        x.slot_b = mb;
+        bool ok = mb > 0 && cudaStreamCreateWithFlags(&x.cs, cudaStreamNonBlocking) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&x.ev, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaMalloc(&x.stage, mb * (size_t) x.slots) == cudaSuccess && cudaMalloc(&x.g, EP) == cudaSuccess &&
+                  cudaMalloc(&x.u, EP) == cudaSuccess && cudaMalloc(&x.h, EP) == cudaSuccess;
+        if (ok)
+            ok = cudaMemset(x.g, 0, EP) == cudaSuccess && cudaMemset(x.u, 0, EP) == cudaSuccess &&
+                 cudaMemset(x.h, 0, EP) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            x.failed = true;
+            std::fprintf(stderr, "ds4: DS4_ERNIE_XS: CUDA%d's staging (%d x %.1f MB) could not be had - no streaming there\n",
+                         d.id, x.slots, (double) mb / 1e6);
+            return nullptr;
+        }
+        std::fprintf(stderr, "ds4: DS4_ERNIE_XS=%.3g: the lead streams that share of a layer's CPU-lane experts (the most "
+                             "rows first, at most %d) over PCIe - CUDA%d, %d staging slots of %.1f MB\n",
+                     xs_frac(), x.slots, d.id, x.slots, (double) mb / 1e6);
+        return &x;
+    }
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
     // #794 (Windows, NVIDIA): every GPU's free VRAM in MiB now (-1: the driver's read failed), the current device kept
     std::vector<long long> free_mib_all() const {
@@ -25368,6 +25425,32 @@ struct Model::Impl {
                 }
                 per[(size_t) e].push_back({t, i});
             }
+        // (local, DS4_ERNIE_XS=<fraction>: the lead's PCIe stream lane - of the layer's CPU-lane experts that RAM holds
+        //  pinned and the helper does not, that share (the most rows first; DS4_ERNIE_XS_MAX at most) DMA'd whole into
+        //  VRAM staging on a copy stream and computed by the VRAM experts' kernels while the CPU lane computes the rest)
+        std::vector<char> xs_pick;
+        std::vector<int> xs_e, xs_row0, xs_n;
+        XsDev* xs = nullptr;
+        if (lead && !L0.mtp && xs_frac() > 0.0 && copy_mode && cp_dma && NH == 1 && !l.ram.empty()) {
+            const bool rx_any = rx_on || rx_win;
+            std::vector<std::pair<int, int>> cand;   // (rows, expert)
+            for (int e = 0; e < l.n_exp; ++e) {
+                const auto& pe = per[(size_t) e];
+                if (pe.empty() || L0.slot[(size_t) e] >= 0 || l.ram[(size_t) e] < 0) continue;
+                if (rx_any && (size_t) e < L0.rx_slot.size() && L0.rx_slot[(size_t) e] >= 0) continue;
+                cand.push_back({(int) pe.size(), e});
+            }
+            int ns = std::min(xs_cap(), (int) std::floor((double) cand.size() * xs_frac() + 0.5));
+            if (ns > 0 && (xs = xs_get(d)) != nullptr) {
+                ns = std::min(ns, xs->slots);
+                std::stable_sort(cand.begin(), cand.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                    return a.first > b.first || (a.first == b.first && a.second < b.second);
+                });
+                xs_pick.assign((size_t) l.n_exp, 0);
+                for (int i = 0; i < ns; ++i) xs_pick[(size_t) cand[(size_t) i].second] = 1;
+                xs_n_cpu += (long long) cand.size() - ns;
+            }
+        }
         for (int e = 0; e < l.n_exp; ++e) {
             const auto& pe = per[(size_t) e];
             if (pe.empty()) continue;
@@ -25393,6 +25476,18 @@ struct Model::Impl {
                 for (const auto& tp : pe) {
                     rxw.push_back({e, tp.first, hw[tp.first * PK + tp.second], (uint32_t) l.rx_slot[(size_t) e]});
                     ++rxw_n[tp.first];
+                }
+            } else if (!xs_pick.empty() && xs_pick[(size_t) e]) {   // (DS4_ERNIE_XS: streamed whole, the lead's rows)
+                xs_e.push_back(e);
+                xs_row0.push_back(nrows);
+                xs_n.push_back((int) pe.size());
+                for (const auto& tp : pe) {
+                    const int t = tp.first;
+                    ga.src[nrows] = t;
+                    cm.row[t][cm.n[t]] = nrows;
+                    cm.w[t][cm.n[t]] = hw[t * PK + tp.second];
+                    ++cm.n[t];
+                    ++nrows;
                 }
             } else
                 for (size_t a = 0; a < pe.size(); a += kc::kExl3CpuMaxN) {
@@ -25467,6 +25562,15 @@ struct Model::Impl {
             st.experts += (int64_t) T * l.k_exp;
             st.cpu_experts += nslots;
         }
+        if (!xs_e.empty()) {   // (DS4_ERNIE_XS: the copies first, on their own stream - the staging's last readers ran
+                               //  before this layer's route in d.st, which the host has waited for)
+            for (size_t i = 0; i < xs_e.size(); ++i)
+                if (!flow_copy_parts(l, l.ram[(size_t) xs_e[i]], xs->stage + i * xs->slot_b, xs->cs)) {
+                    err = "DS4_ERNIE_XS: a copy was refused";
+                    return false;
+                }
+            CK(cudaEventRecord(xs->ev, xs->cs));
+        }
         if (nrows > 0) {
             ernie_gather(lat, ga, nrows, E, d.e_xe, s);
             // (a TP member's part of a VRAM expert: its slot's FFN rows / columns, laid out as its hlay)
@@ -25498,6 +25602,40 @@ struct Model::Impl {
                 j.push_back(job(vmat(i, 2), d.e_xh + (size_t) vrow0[i] * FFm, d.e_ed + (size_t) vrow0[i] * E, vn[i],
                                 FFm, E));
             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
+        }
+        if (!xs_e.empty()) {   // (DS4_ERNIE_XS: the streamed experts whole, after their copies - the VRAM ones' kernels)
+            CK(cudaStreamWaitEvent(s, xs->ev, 0));
+            std::vector<x3::Mat> xm(xs_e.size() * 3);
+            for (size_t i = 0; i < xs_e.size(); ++i)
+                for (int r = 0; r < 3; ++r) {
+                    x3::Mat& m = xm[i * 3 + (size_t) r];
+                    m.gg_type = gg::expert_type(l.lay, r);
+                    m.fmt = m.gg_type == gg::kTypeMXFP4 ? gg::kFmtMXFP4 : gg::kFmtGG;
+                    m.raw = xs->stage + i * xs->slot_b + l.lay.trellis[r];
+                    m.k = r < 2 ? E : FF;
+                    m.n = r < 2 ? FF : E;
+                }
+            std::vector<x3::MvJob> j;
+            for (size_t i = 0; i < xs_e.size(); ++i) {
+                j.push_back(job(xm[i * 3], d.e_xe + (size_t) xs_row0[i] * E, xs->g + (size_t) xs_row0[i] * FF, xs_n[i], E,
+                                FF));
+                j.push_back(job(xm[i * 3 + 1], d.e_xe + (size_t) xs_row0[i] * E, xs->u + (size_t) xs_row0[i] * FF, xs_n[i],
+                                E, FF));
+            }
+            if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
+            situ_mul(xs->g, xs->u, (size_t) nrows * FF, g.situ_b, g.situ_l, xs->h, s);
+            j.clear();
+            for (size_t i = 0; i < xs_e.size(); ++i)
+                j.push_back(job(xm[i * 3 + 2], xs->h + (size_t) xs_row0[i] * FF, d.e_ed + (size_t) xs_row0[i] * E, xs_n[i],
+                                FF, E));
+            if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
+            xs_n_exp += (long long) xs_e.size();
+            for (int n : xs_n) xs_n_rows += n;
+            if (++xs_n_calls % 16384 == 0)
+                std::fprintf(stderr, "ds4: DS4_ERNIE_XS: %lld experts streamed in %lld layer calls (%.2f a call, %.2f rows "
+                                     "each); %lld candidates left on the CPU lane\n",
+                             xs_n_exp, xs_n_calls, (double) xs_n_exp / (double) xs_n_calls,
+                             (double) xs_n_rows / (double) xs_n_exp, xs_n_cpu);
         }
         prof_mark(d, 3);
         if (!ents.empty() || rx_go) {
