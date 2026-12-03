@@ -25468,14 +25468,15 @@ struct Model::Impl {
             });
             int ns = std::min(xs_cap() * nmx, (int) std::floor((double) cand.size() * xs_frac() + 0.5));
             if (xs_auto()) {
-                static const double row_us = xs_env_us("DS4_ERNIE_XS_ROW_US", 80.0),
-                                    dma_us = xs_env_us("DS4_ERNIE_XS_DMA_US", 240.0);
+                static const double row_us = xs_env_us("DS4_ERNIE_XS_ROW_US", 12.0),
+                                    exp_us = xs_env_us("DS4_ERNIE_XS_EXP_US", 65.0),
+                                    dma_us = xs_env_us("DS4_ERNIE_XS_DMA_US", 230.0);
                 double cpu = 0.0;
-                for (const auto& c : cand) cpu += (double) c.first * row_us;
+                for (const auto& c : cand) cpu += exp_us + (double) c.first * row_us;
                 double best = cpu;
                 ns = 0;
                 while (ns < (int) cand.size() && ns < xs_cap() * nmx) {
-                    const double cpu2 = cpu - (double) cand[(size_t) ns].first * row_us,
+                    const double cpu2 = cpu - exp_us - (double) cand[(size_t) ns].first * row_us,
                                  t2 = std::max(cpu2, (double) ((ns + nmx) / nmx) * dma_us);
                     if (t2 >= best) break;
                     best = t2;
