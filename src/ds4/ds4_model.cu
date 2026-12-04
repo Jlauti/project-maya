@@ -850,6 +850,18 @@ struct Chunk {
     int ring_n = 0;
     cudaStream_t cs = nullptr;
     cudaEvent_t filled[kParts] = {}, freed[kParts] = {};
+    // (trinity DS4_STREAM_TL: the chunked pass's timeline - timing events, created once, and the run's marks)
+    struct TlMark {
+        int k, il, q;
+        char kind;
+        int ev;
+        double host_ms;
+    };
+    std::vector<cudaEvent_t> tl_ev;
+    std::vector<TlMark> tl_m;
+    size_t tl_n = 0;
+    double tl_h0 = 0;
+    bool tl_on = false;
     bool spec_said = false;   // (the log's line once: the ring's first batches before a layer's routing, run_dev_chunks)
     // in place (file_experts): each streamed expert's file region read into pinned staging (ring_n slots of
     // stage_stride bytes, a part's slots free again once its `filled` copies are done) by the readers, in parallel,
@@ -6794,6 +6806,87 @@ struct Model::Impl {
         const int old = ring_step_live().exchange(v);
         if (old != v) std::fprintf(stderr, "ds4: DS4_RING_STEP %d (DS4_RING_STEP_FILE, CUDA%d)\n", v, dev);
     }
+    // DS4_STREAM_TL=1 (trinity, ledger ds8; unset: nothing recorded, as before): the chunked pass's timeline on each
+    // device off the flow, layer by layer - E its start, A attention done, R routing done, S the shared expert done (the
+    // compute stream's events), H the host holding the bounds, P the CPU share planned (host); a streamed batch q: wq
+    // the host at it (before its waits), cq its copies start (the copy stream; the host's time: staging done), Cq its
+    // copies done (host: queued), bq its compute start, Bq done, Vq the VRAM experts' share after it; v the VRAM rest,
+    // F the CPU share joined and added, X the layer's end.  Each mark gpu_ms/host_ms from the run's start (gpu -1: a
+    // host mark), printed at the run's end, a line a layer (`DS4_TL`).  Runs of at most DS4_STREAM_TL_MAX tokens (4096:
+    // warm turns, not a cold read).  Timers only: the same work, ~30 events a layer
+    static int tl_max() {
+        static const int n = [] {
+            const char* e = ds4_env("DS4_STREAM_TL");
+            if (e == nullptr || std::atoi(e) == 0) return 0;
+            const char* m = ds4_env("DS4_STREAM_TL_MAX");
+            return m != nullptr ? std::max(1, std::atoi(m)) : 4096;
+        }();
+        return n;
+    }
+    static constexpr size_t kTlEv = 8192;
+    void tl_mark(Chunk& c, cudaStream_t st, int k, int il, int q, char kind) {
+        if (!c.tl_on) return;
+        int ev = -1;
+        if (st != nullptr && c.tl_n < c.tl_ev.size() && cudaEventRecord(c.tl_ev[c.tl_n], st) == cudaSuccess)
+            ev = (int) c.tl_n++;
+        c.tl_m.push_back({k, il, q, kind, ev, now_ms() - c.tl_h0});
+    }
+    void tl_begin(Dev& d, Chunk& c, int tokens) {
+        c.tl_on = false;
+        c.tl_m.clear();
+        c.tl_n = 0;
+        if (tl_max() == 0 || tokens > tl_max() || c.flow) return;
+        if (c.tl_ev.empty()) {
+            c.tl_ev.assign(kTlEv, nullptr);
+            for (cudaEvent_t& e : c.tl_ev)
+                if (cudaEventCreate(&e) != cudaSuccess) e = nullptr;
+            for (cudaEvent_t e : c.tl_ev)
+                if (e == nullptr) {
+                    std::fprintf(stderr, "ds4: DS4_STREAM_TL: CUDA%d's timing events not created: off\n", d.id);
+                    c.tl_ev.clear();
+                    return;
+                }
+        }
+        c.tl_on = true;
+        c.tl_h0 = now_ms();
+        tl_mark(c, d.st, -1, -1, -1, '0');   // (the base: the compute stream at the run's start)
+    }
+    void tl_end(Dev& d, Chunk& c, int tokens) {
+        if (!c.tl_on) return;
+        c.tl_on = false;
+        cudaStreamSynchronize(d.st);
+        cudaStreamSynchronize(c.cs);
+        if (c.tl_m.empty() || c.tl_m[0].ev < 0) return;
+        const cudaEvent_t base = c.tl_ev[(size_t) c.tl_m[0].ev];
+        std::vector<Chunk::TlMark> m(c.tl_m.begin() + 1, c.tl_m.end());
+        std::stable_sort(m.begin(), m.end(), [](const Chunk::TlMark& a, const Chunk::TlMark& b) {
+            return a.k != b.k ? a.k < b.k : a.il < b.il;
+        });
+        std::fprintf(stderr, "DS4_TL_RUN gpu=%d tokens=%d marks=%zu events=%zu\n", d.id, tokens, m.size(), c.tl_n);
+        std::string line;
+        int ck = INT_MIN, cl = INT_MIN;
+        const auto flush = [&] {
+            if (!line.empty())
+                std::fprintf(stderr, "DS4_TL gpu=%d tokens=%d k=%d il=%d%s\n", d.id, tokens, ck, cl, line.c_str());
+            line.clear();
+        };
+        char b[64];
+        for (const Chunk::TlMark& x : m) {
+            if (x.k != ck || x.il != cl) {
+                flush();
+                ck = x.k;
+                cl = x.il;
+            }
+            float gms = -1;
+            if (x.ev >= 0) cudaEventElapsedTime(&gms, base, c.tl_ev[(size_t) x.ev]);
+            if (x.q >= 0) std::snprintf(b, sizeof b, " %c%d=%.2f/%.2f", x.kind, x.q, gms, x.host_ms);
+            else std::snprintf(b, sizeof b, " %c=%.2f/%.2f", x.kind, gms, x.host_ms);
+            line += b;
+        }
+        flush();
+        c.tl_m.clear();
+        c.tl_n = 0;
+    }
     bool copy_ahead(Dev& d, Chunk& c, Streamer& S, int di, std::string& err, int most = INT_MAX) {
         const int P = Chunk::kParts;
         for (int added = 0; S.cp < S.b.size() && S.cp < S.kp + P && added < most; ++added) {
@@ -6806,6 +6899,7 @@ struct Model::Impl {
             //  row picked adds nothing, copied or not)
             const bool skip_unpicked = S.skips(bt.k);
             if (skip_unpicked && (bt.il != S.routed_layer || bt.k != S.routed_chunk) && !S.spec(bt.k)) break;
+            tl_mark(c, nullptr, bt.k, bt.il, (int) S.cp, 'w');   // (DS4_STREAM_TL)
             const int half = (int) (S.cp % P);
             const Layer& l0 = L[(size_t) bt.il];
             // Preserve the original virtual slots, batches and accumulation order.
@@ -6841,6 +6935,7 @@ struct Model::Impl {
                     return false;
                 }
             }
+            tl_mark(c, c.cs, bt.k, bt.il, (int) S.cp, 'c');   // (DS4_STREAM_TL: staged; the copies start)
             for (int i = 0; i < bt.n; ++i) {
                 if (!picked(i)) { ++S.skipped; continue; }
                 if (skip_unpicked) ++S.copied;
@@ -6854,6 +6949,7 @@ struct Model::Impl {
             }
             CK(cudaEventRecord(c.filled[half], c.cs));
             ++S.cp;
+            tl_mark(c, c.cs, bt.k, bt.il, (int) S.cp - 1, 'C');   // (DS4_STREAM_TL: the copies done)
             S.done.store(S.cp, std::memory_order_relaxed);
         }
         return true;
@@ -20607,6 +20703,7 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         prof_mark(d, 0);
         const int nm = L0.nm;
+        tl_mark(c, s, wp.k, L0.il, -1, 'E');   // (DS4_STREAM_TL)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -20896,6 +20993,7 @@ struct Model::Impl {
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         prof_mark(d, 1);
         kick(s);   // (the attention submitted while the host queues the routing)
+        tl_mark(c, s, wp.k, L0.il, -1, 'A');
         // the MoE
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
@@ -20913,6 +21011,7 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
+        tl_mark(c, s, wp.k, L0.il, -1, 'R');
         // (MAYA_MIXED_HELPER, DS4_RHELPER_PROMPT: the helper's share of the chunk's experts out before the shared expert)
         const bool rhp = mi == 0 && rh_p_ok(L0, c, T);
         std::vector<char> rh_vt;
@@ -20927,6 +21026,7 @@ struct Model::Impl {
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         prof_mark(d, 2);
+        tl_mark(c, s, wp.k, L0.il, -1, 'S');
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared
         // expert: the next items (this layer's likely experts, queued when the layer before routed) go out as they
         // are ready and ring slots free, not only once the bounds are back (DS4_FLOW_PUMP_WAIT=0: wait as before)
@@ -20939,6 +21039,7 @@ struct Model::Impl {
             }
         CK(cudaStreamSynchronize(s));
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
+        tl_mark(c, nullptr, wp.k, L0.il, -1, 'H');
         // pv_n is this run's resident prefix: slots lent to buffers are streamed, not hits.
         if (S.collect_prefill && !S.prefill.add_bounds(b.data(), (size_t) n_vs, (size_t) L0.pv_n)) {
             err = "invalid prefill routing bounds for statistics";
@@ -21020,6 +21121,7 @@ struct Model::Impl {
         const bool tpc = !b2.empty();
         const std::vector<int>& bb = tpc ? b2 : b;
         const int rstep = S.skips(wp.k) ? ring_step() : 0;   // (DS4_RING_STEP: copy_ahead)
+        tl_mark(c, nullptr, wp.k, L0.il, -1, 'P');
         if (S.skips(wp.k)) {
             S.routed_layer = L0.il;
             S.routed_chunk = wp.k;
@@ -21040,20 +21142,25 @@ struct Model::Impl {
             const int half = (int) (S.kp % P);
             CK(cudaStreamWaitEvent(s, c.filled[half], 0));
             const int v0 = L0.pv_n + bt.j0;
+            tl_mark(c, s, wp.k, L0.il, (int) S.kp, 'b');
             if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
                          bb.data(), v0, v0 + bt.n, T, err))
                 return false;
             CK(cudaEventRecord(c.freed[half], s));
             ++S.kp;
+            tl_mark(c, s, wp.k, L0.il, (int) S.kp - 1, 'B');
             if (rstep == 0 && !copy_ahead(d, c, S, di, err)) return false;
             const int v_to = (int) ((int64_t) L0.pv_n * (bi + 1) / nb);
             if (!run_vram(d, c, L0, l, l, bb.data(), v_done, v_to, T, err)) return false;
             v_done = v_to;
+            tl_mark(c, s, wp.k, L0.il, (int) S.kp - 1, 'V');
             if (rstep > 0 && !copy_ahead(d, c, S, di, err, rstep)) return false;   // (after the VRAM share)
         }
         if (!run_vram(d, c, L0, l, l, bb.data(), v_done, L0.pv_n, T, err)) return false;
+        tl_mark(c, s, wp.k, L0.il, -1, 'v');
         if (tpc) {
             if (!pcpu_finish(d, c, l, T, err)) return false;   // (the lead's: the CPU share's whole experts, once)
+            tl_mark(c, s, wp.k, L0.il, -1, 'F');
             CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (as planned)
         }
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
@@ -21072,6 +21179,7 @@ struct Model::Impl {
         }
         CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
         prof_mark(d, 3);
+        tl_mark(c, s, wp.k, L0.il, -1, 'X');
         kick(s);   // (Windows HIP: the experts and the layer's end submitted now, not at the next layer's wait)
         return true;
     }
@@ -21594,6 +21702,7 @@ struct Model::Impl {
             }
         } ra_join{ra_stop, ra};
         ring_step_refresh(d.id);   // (DS4_RING_STEP_FILE)
+        tl_begin(d, c, std::accumulate(run.T.begin(), run.T.end(), 0));   // (DS4_STREAM_TL)
         if (!copy_ahead(d, c, S, di, err)) return false;
         // this device's Engram layers: chunk k's rows read on a helper thread while chunk k - 1 runs (slot k % 2, once
         // chunk k - 2's copy of it is done)
@@ -21869,6 +21978,7 @@ struct Model::Impl {
             for (cudaEvent_t e : tr_ev)
                 if (e) cudaEventDestroy(e);
         }
+        tl_end(d, c, std::accumulate(run.T.begin(), run.T.end(), 0));   // (DS4_STREAM_TL)
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
         pcpu_report(S.collect_prefill, d.id, c);
         if (!c.flow && S.copied + S.skipped + S.pooled > 0 && std::getenv("DS4_FLOW_STATS") != nullptr)
