@@ -1676,6 +1676,7 @@ bool own(int type) {
         if (gflag != nullptr) *gflag = tg < tb;
         double tv = 1e30;
         std::string vrep;
+        bool v3_forced = false;   // (IQ3_XXS, DS4_IQ3V=2: the checked second-generation form, below)
         if (k == 2 || k == 3) {   // (IQ2_XXS / IQ2_S: the second-generation forms this CPU runs, each checked
                                   //  against ggml-cpu's dot)
             int& gv = k == 2 ? g_iq2v : g_iq2sv;
@@ -1743,7 +1744,20 @@ bool own(int type) {
                 if (vok[v] && tvs[v] < tv) tv = tvs[v], best = v;
                 vrep += " v" + std::to_string(v) + " " + (vok[v] ? std::to_string((int) tvs[v]) : std::string("-"));
             }
-            if (best > 0 && tv < std::min(tb, tg)) {
+            // (DS4_IQ3V=2: the fastest second-generation form that passed own_check - ggml-cpu's bits - taken without
+            //  the race against the rows above and native's 10 % margin, for every call.  One-shot timings at the load
+            //  sit on that margin here (Zen 3, 1 thread: v3 126 us against native 140, 0.9x = 126), so each start ran
+            //  either rows; v3 is 10-23 % faster at 1 and 4 tokens in the lane bench, the same bits)
+            static const bool v_force = [] {
+                const char* e = std::getenv("DS4_IQ3V");
+                return e != nullptr && std::atoi(e) == 2;
+            }();
+            if (best > 0 && v_force) {
+                g_iq3v = best;
+                g_iq3v_multi = true;
+                v3_forced = true;
+                vrep += " | forced (DS4_IQ3V=2)";
+            } else if (best > 0 && tv < std::min(tb, tg)) {
                 g_iq3v = best;
                 const bool g2 = gflag != nullptr && *gflag;   // (the rows above as chosen: the blend or gather form)
                 if (g2 ? good_g : good) {
@@ -1760,7 +1774,7 @@ bool own(int type) {
                 }
             }
         }
-        ok[k] = std::min(std::min(tb, tg), tv) < 0.9 * tn;
+        ok[k] = std::min(std::min(tb, tg), tv) < 0.9 * tn || v3_forced;
         if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
             std::fprintf(stderr, "ds4: CPU lane %s rows (%d token%s): native %.0f us, ours %.0f us%s -> %s\n",
                          ggml_type_name((ggml_type) type), nt, nt > 1 ? "s" : "", tn, tb, ((gflag != nullptr ? std::string(" (second form: gather / one table ") + std::to_string((int) tg) + " us)" : std::string()) + vrep).c_str(),
