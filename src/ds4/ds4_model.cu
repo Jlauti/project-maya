@@ -12763,6 +12763,10 @@ struct Model::Impl {
                     if (t < kWin && !done[t]) {
                         done[t] = true;
                         xq_tok[nq++] = t;
+                    } else if (t >= kWin) {   // (trinity: a row past the window - the chunk's CPU share,
+                        //  PREFILL_CPU, comes here with chunk token indices - quantized into its slot's row,
+                        //  serial as before #1505; its entry's h quant takes that row only after its gate / up)
+                        gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
                     }
                 }
         }
@@ -12957,6 +12961,9 @@ struct Model::Impl {
                     if (t < kWin && !done[t]) {
                         done[t] = true;
                         xq_tok[nq++] = t;
+                    } else if (t >= kWin) {   // (trinity: a row past the window, as cpu_experts_iq's)
+                        if (mx_gu) gg::mx_quant(x + (size_t) t * ldx, E, x_act(en, i));
+                        else gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
                     }
                 }
         }
