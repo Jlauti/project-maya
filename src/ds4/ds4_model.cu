@@ -7427,8 +7427,29 @@ struct Model::Impl {
     // layer's time sits at a step's edge; DS4_PREFILL_CPU_EXPERT_MS for every device where it is set, its default where
     // the link was not measured (one value for every device gave the slowest link the smallest CPU share on a layer
     // split of a 5090 on PCIe 5 x8 and two 3090s on PCIe 4 x4 / x8, #959)
+    // DS4_PCPU_EXP_FILE=path (tests, ledger ds10; unset: nothing read): the file's number, ms, read at each chunked
+    // pass's start, in place of DS4_PREFILL_CPU_EXPERT_MS for every device (<= 0 or unreadable: as before) - the A/B
+    // inside one engine start.  The tests change the file only while the engine is idle, so TP members plan alike.
+    static std::atomic<double>& pcpu_exp_live() {
+        static std::atomic<double> v{-1.0};
+        return v;
+    }
+    static void pcpu_exp_refresh(int dev) {
+        static const char* f = ds4_env("DS4_PCPU_EXP_FILE");
+        if (f == nullptr) return;
+        double v = -1.0;
+        if (FILE* fp = std::fopen(f, "r")) {
+            if (std::fscanf(fp, "%lf", &v) != 1) v = -1.0;
+            std::fclose(fp);
+        }
+        if (!(v > 0.0)) v = -1.0;
+        const double old = pcpu_exp_live().exchange(v);
+        if (old != v) std::fprintf(stderr, "ds4: DS4_PREFILL_CPU_EXPERT_MS %.3f (DS4_PCPU_EXP_FILE, CUDA%d)\n", v, dev);
+    }
     static double pcpu_exp_ms(const Chunk& c, const Layer& l) {
         const PcpuCfg& cf = pcpu_cfg();
+        const double live = pcpu_exp_live().load(std::memory_order_relaxed);
+        if (live > 0.0) return live;   // (DS4_PCPU_EXP_FILE)
         if (cf.exp_set || c.pc_link <= 0) return cf.exp_ms;
         return std::max(0.05, std::round((double) unit(l) / c.pc_link * 1e3 / 0.05) * 0.05);
     }
@@ -21430,6 +21451,7 @@ struct Model::Impl {
     bool run_dev_chunks(int di, const Run& run, std::string& err) {
         Dev& d = devs[(size_t) di];
         Chunk& c = *chunks[(size_t) di];
+        pcpu_exp_refresh(d.id);   // (DS4_PCPU_EXP_FILE)
         // A selected helper/drafter-only device has no trunk chunks to admit.
         // Letting its empty loop advance halt_seen would immediately commit the
         // entire prompt, preventing a Stop from cutting the real TP workers short.
