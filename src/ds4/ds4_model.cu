@@ -6773,7 +6773,26 @@ struct Model::Impl {
             const char* v = ds4_env("DS4_RING_STEP");
             return v != nullptr ? std::max(0, std::min(Chunk::kParts, std::atoi(v))) : 0;
         }();
-        return n;
+        const int live = ring_step_live().load(std::memory_order_relaxed);
+        return live >= 0 ? live : n;
+    }
+    // DS4_RING_STEP_FILE=path (tests, ledger ds9; unset: nothing read): the file's number, read at each chunked pass's
+    // start, in place of DS4_RING_STEP - the A/B inside one engine start (one placement, one set of CPU-share costs)
+    static std::atomic<int>& ring_step_live() {
+        static std::atomic<int> v{-1};
+        return v;
+    }
+    static void ring_step_refresh(int dev) {
+        static const char* f = ds4_env("DS4_RING_STEP_FILE");
+        if (f == nullptr) return;
+        int v = 0;
+        if (FILE* fp = std::fopen(f, "r")) {
+            if (std::fscanf(fp, "%d", &v) != 1) v = 0;
+            std::fclose(fp);
+        }
+        v = std::max(0, std::min(Chunk::kParts, v));
+        const int old = ring_step_live().exchange(v);
+        if (old != v) std::fprintf(stderr, "ds4: DS4_RING_STEP %d (DS4_RING_STEP_FILE, CUDA%d)\n", v, dev);
     }
     bool copy_ahead(Dev& d, Chunk& c, Streamer& S, int di, std::string& err, int most = INT_MAX) {
         const int P = Chunk::kParts;
@@ -21552,6 +21571,7 @@ struct Model::Impl {
                 if (th.joinable()) th.join();
             }
         } ra_join{ra_stop, ra};
+        ring_step_refresh(d.id);   // (DS4_RING_STEP_FILE)
         if (!copy_ahead(d, c, S, di, err)) return false;
         // this device's Engram layers: chunk k's rows read on a helper thread while chunk k - 1 runs (slot k % 2, once
         // chunk k - 2's copy of it is done)
