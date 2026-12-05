@@ -6763,9 +6763,21 @@ struct Model::Impl {
         }();
         return n;
     }
-    bool copy_ahead(Dev& d, Chunk& c, Streamer& S, int di, std::string& err) {
+    // DS4_RING_STEP=n (trinity, ledger ds9; unset or 0: as before): once a layer's routing is known, its streamed
+    // batches are staged at most n a call - the first batch's compute queued as soon as its copies are, not after the
+    // ring's four (the host gathering the next three while the device waited), and each batch's VRAM share queued before
+    // the next batch's staging (run_layer_chunk's loop), so the device has it while the host gathers.  The same slots,
+    // batches, copies and kernels in the same order on each stream: only when the host queues them
+    static int ring_step() {
+        static const int n = [] {
+            const char* v = ds4_env("DS4_RING_STEP");
+            return v != nullptr ? std::max(0, std::min(Chunk::kParts, std::atoi(v))) : 0;
+        }();
+        return n;
+    }
+    bool copy_ahead(Dev& d, Chunk& c, Streamer& S, int di, std::string& err, int most = INT_MAX) {
         const int P = Chunk::kParts;
-        while (S.cp < S.b.size() && S.cp < S.kp + P) {
+        for (int added = 0; S.cp < S.b.size() && S.cp < S.kp + P && added < most; ++added) {
             const Batch& bt = S.b[S.cp];
             // Wait for this layer's routing rather than staging every expert
             // speculatively. Copies still overlap compute within the layer.
@@ -20967,11 +20979,12 @@ struct Model::Impl {
         } tpc_join{c};
         const bool tpc = !b2.empty();
         const std::vector<int>& bb = tpc ? b2 : b;
+        const int rstep = S.skips(wp.k) ? ring_step() : 0;   // (DS4_RING_STEP: copy_ahead)
         if (S.skips(wp.k)) {
             S.routed_layer = L0.il;
             S.routed_chunk = wp.k;
             S.routed_bounds = bb;
-            if (!copy_ahead(d, c, S, di, err)) return false;
+            if (!copy_ahead(d, c, S, di, err, rstep > 0 ? rstep : INT_MAX)) return false;
         }
         int nb = 0;
         for (size_t q = S.kp; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == wp.k; ++q) ++nb;
@@ -20992,10 +21005,11 @@ struct Model::Impl {
                 return false;
             CK(cudaEventRecord(c.freed[half], s));
             ++S.kp;
-            if (!copy_ahead(d, c, S, di, err)) return false;
+            if (rstep == 0 && !copy_ahead(d, c, S, di, err)) return false;
             const int v_to = (int) ((int64_t) L0.pv_n * (bi + 1) / nb);
             if (!run_vram(d, c, L0, l, l, bb.data(), v_done, v_to, T, err)) return false;
             v_done = v_to;
+            if (rstep > 0 && !copy_ahead(d, c, S, di, err, rstep)) return false;   // (after the VRAM share)
         }
         if (!run_vram(d, c, L0, l, l, bb.data(), v_done, L0.pv_n, T, err)) return false;
         if (tpc) {
