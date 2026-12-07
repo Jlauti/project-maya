@@ -627,9 +627,11 @@ void mla_kv_store(const float* kva, int T, int kvl, int rope, const float* w, fl
 /// q [T][H][nope + rope] (q_pe rotated) -> qa [T][H][kvl + rope]: q_nope through W_uk ([H][nope][kvl] BF16), then q_pe
 void mla_absorb(const float* q, const uint16_t* wuk, int T, int H, int nope, int rope, int kvl, float* qa, cudaStream_t s);
 /// the latent attention: query t (position pos0 + t) over the keys sel[t][0 .. nsel[t]) (sel null: positions
-/// 0 .. pos0 + t), the sink in the denominator -> out [T][H][kvl]; false (nothing launched): more keys than it takes
+/// 0 .. pos0 + t), the sink in the denominator -> out [T][H][kvl]; false (nothing launched): more keys than it takes.
+/// scratch (scratch_n floats, free for the call): a decode window's split kernels' (local, B6); null: the one-block kernel
 bool mla_attn(const float* qa, const uint16_t* cache, int T, int H, int kvl, int rope, int pos0, const int* sel,
-              int sel_stride, const int* nsel, int max_keys, const float* sink, float scale, float* out, cudaStream_t s);
+              int sel_stride, const int* nsel, int max_keys, const float* sink, float scale, float* out, cudaStream_t s,
+              float* scratch = nullptr, size_t scratch_n = 0);
 int mla_max_keys();
 /// o [T][H][kvl] -> y [T][H][v] through W_uv ([H][v][kvl] BF16)
 void mla_vup(const float* o, const uint16_t* wuv, int T, int H, int kvl, int v, float* y, cudaStream_t s);

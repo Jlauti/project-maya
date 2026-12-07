@@ -25449,9 +25449,12 @@ struct Model::Impl {
         ix_key(d.e_ixk, l.ix_kn_w, l.ix_kn_b, T, R, (int) p0, d.freqs_mla, l.m_ik, s);
         const int64_t last = p0 + T;   // (the cache's positions 0 .. last - 1)
         const float scale = 1.0f / std::sqrt((float) QK);
+        // (B6: the split attention's scratch - the indexer's score rows, which topk has read before the attention runs and
+        //  the next layer's indexer writes after it)
+        const size_t mla_sn = (size_t) kWin * ((size_t) o.max_context + 64);
         if (last <= (int64_t) g.win + g.ix_topk) {
             if (!mla_attn(d.e_qa, l.m_cache, T, MH, KL, R, (int) p0, nullptr, 0, nullptr, (int) last, l.sink, scale,
-                          d.e_olat, s)) {
+                          d.e_olat, s, d.scores, mla_sn)) {
                 err = "ERNIE-5.5: the MLA attention refused " + std::to_string(last) + " keys";
                 return false;
             }
@@ -25482,7 +25485,7 @@ struct Model::Impl {
             topk(d.scores, ss, T, lim, nullptr, 0, 1, d.e_sel, kErnieSel, s, &d.tks);
             sel_window(d.e_sel, kErnieSel, es, T, g.win, d.e_nsel, s);
             if (!mla_attn(d.e_qa, l.m_cache, T, MH, KL, R, (int) p0, d.e_sel, kErnieSel, d.e_nsel, g.ix_topk + g.win,
-                          l.sink, scale, d.e_olat, s)) {
+                          l.sink, scale, d.e_olat, s, d.scores, mla_sn)) {
                 err = "ERNIE-5.5: the MLA attention refused " + std::to_string(g.ix_topk + g.win) + " keys";
                 return false;
             }

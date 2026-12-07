@@ -5700,6 +5700,184 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
     }
 }
 
+// (local, backlog B6) a decode window's MLA attention (T <= kAttnScratchT; kvl 512 + rope 64) in three kernels for
+// mla_attn_kernel's bits.  Its one block a (head, row) reads every key's row once for each head - ~0.95 ms a layer at
+// 30K, 1641 us an MLA half-layer, the attention's largest kernel (c/att_split on the d3 trace).  The same arithmetic in
+// the same order, spread over the GPU:
+//   score: a block a (8 heads, 64 keys, row); a warp a head, the keys staged once in LDS for its 8 heads - each key's
+//          dot the old one's (lane l sums d = l, l + 32, ... in order, warp_sum, * scale), four keys in flight
+//   soft:  a block a (head, row), 256 threads: the old max, exp and denominator code as it is (the same partition); the
+//          probabilities in place, 1 / den beside them
+//   out:   a block a (OD dims, 4 heads, row): each thread one (head, dim) fmaf chain over every key in key order - the
+//          old serial chain - from double-buffered LDS tiles of 64 keys' OD-dim slices; then * inv
+// S [T][H][ks] floats, then inv [T][H]: the caller's scratch (the window's indexer score rows, free once topk read them).
+// Byte for byte the old kernel's in c/mlabench (sparse 2048-2176 keys at T 1, 2, 5; dense 40-2005 keys at T 1, 5, 7)
+// and 4.7-11x quicker at 2176 keys (T 5: 1078 -> 211 us; T 1: 623 -> 54 us); DS4_MLA_DEC=0: the one-block kernel
+constexpr int kMlaDRow = 576, kMlaDKvl = 512, kMlaDRowU4 = kMlaDRow / 8, kMlaDHG = 8, kMlaDChunk = 64, kMlaDKT = 64;
+constexpr int kMlaDecMin = 64;   // (fewer keys: the one-block kernel is as quick - 40 keys at T 7: 15.5 against 23 us)
+template <int KT>
+__global__ void __launch_bounds__(256) mla_dec_score_kernel(const float* __restrict__ qa, const uint16_t* __restrict__ cache,
+                                                            int H, int pos0, const int* __restrict__ sel, int sel_stride,
+                                                            const int* __restrict__ nsel, int ks, float scale,
+                                                            float* __restrict__ S) {
+    pdl_wait();
+    pdl_trigger();
+    const int hg = blockIdx.x, kc = blockIdx.y, t = blockIdx.z;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const int h = hg * kMlaDHG + wp;
+    const int n = sel != nullptr ? nsel[t] : pos0 + t + 1;
+    const int nk = min(n, kMlaKeys);
+    const int j0 = kc * kMlaDChunk, j1 = min(nk, j0 + kMlaDChunk);
+    if (j0 >= j1) return;   // (the whole block: a short row's chunks past its keys)
+    __shared__ __align__(16) uint16_t kt[KT * kMlaDRow];
+    __shared__ int keys[KT];
+    float q[kMlaDRow / 32];
+    const float* qh = qa + ((size_t) t * H + h) * kMlaDRow;
+#pragma unroll
+    for (int i = 0; i < kMlaDRow / 32; ++i) q[i] = qh[lane + 32 * i];
+    float* Sh = S + ((size_t) t * H + h) * ks;
+    for (int b = j0; b < j1; b += KT) {
+        const int nb = min(KT, j1 - b);
+        if (threadIdx.x < KT)
+            keys[threadIdx.x] = threadIdx.x < nb ? (sel != nullptr ? sel[(size_t) t * sel_stride + b + threadIdx.x] : b + threadIdx.x) : 0;
+        __syncthreads();
+        for (int i = threadIdx.x; i < nb * kMlaDRowU4; i += blockDim.x) {
+            const int r = i / kMlaDRowU4, c = i - r * kMlaDRowU4;
+            ((uint4*) kt)[i] = ((const uint4*) (cache + (size_t) keys[r] * kMlaDRow))[c];
+        }
+        __syncthreads();
+        int k = 0;
+        for (; k + 4 <= nb; k += 4) {   // (four keys' dots and warp sums in flight - each key's as before)
+            const uint16_t* k0 = kt + k * kMlaDRow + lane;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kMlaDRow / 32; ++i) {
+                a0 = fmaf(q[i], bf16f(k0[32 * i]), a0);
+                a1 = fmaf(q[i], bf16f(k0[kMlaDRow + 32 * i]), a1);
+                a2 = fmaf(q[i], bf16f(k0[2 * kMlaDRow + 32 * i]), a2);
+                a3 = fmaf(q[i], bf16f(k0[3 * kMlaDRow + 32 * i]), a3);
+            }
+            a0 = warp_sum(a0);
+            a1 = warp_sum(a1);
+            a2 = warp_sum(a2);
+            a3 = warp_sum(a3);
+            if (lane == 0) {
+                Sh[b + k] = a0 * scale;
+                Sh[b + k + 1] = a1 * scale;
+                Sh[b + k + 2] = a2 * scale;
+                Sh[b + k + 3] = a3 * scale;
+            }
+        }
+        for (; k < nb; ++k) {
+            const uint16_t* kr = kt + k * kMlaDRow;
+            float a = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kMlaDRow / 32; ++i) a = fmaf(q[i], bf16f(kr[lane + 32 * i]), a);
+            a = warp_sum(a);
+            if (lane == 0) Sh[b + k] = a * scale;
+        }
+        __syncthreads();
+    }
+}
+__global__ void __launch_bounds__(256) mla_dec_soft_kernel(int H, int pos0, const int* __restrict__ nsel, int has_sel,
+                                                           int ks, const float* __restrict__ sink, float* __restrict__ S,
+                                                           float* __restrict__ inv_out) {
+    pdl_wait();
+    pdl_trigger();
+    const int h = blockIdx.x, t = blockIdx.y;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __shared__ float red[32];
+    const int n = has_sel ? nsel[t] : pos0 + t + 1;
+    const int nk = min(n, kMlaKeys);
+    float* sc = S + ((size_t) t * H + h) * ks;
+    float m = sink[h];
+    for (int j = threadIdx.x; j < nk; j += blockDim.x) m = fmaxf(m, sc[j]);
+    m = warp_max(m);
+    if (lane == 0) red[wp] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float v = red[0];
+        for (int q = 1; q < nw; ++q) v = fmaxf(v, red[q]);
+        red[0] = v;
+    }
+    __syncthreads();
+    m = red[0];
+    __syncthreads();
+    float s = 0.0f;
+    for (int j = threadIdx.x; j < nk; j += blockDim.x) {
+        const float p = expf(sc[j] - m);
+        sc[j] = p;
+        s += p;
+    }
+    const float den = block_sum(s) + expf(sink[h] - m);
+    if (threadIdx.x == 0) inv_out[t * H + h] = 1.0f / den;
+}
+template <int OH, int OD>
+__global__ void __launch_bounds__(OH * OD) mla_dec_out_kernel(const uint16_t* __restrict__ cache, int H, int pos0,
+                                                              const int* __restrict__ sel, int sel_stride,
+                                                              const int* __restrict__ nsel, int ks,
+                                                              const float* __restrict__ P, const float* __restrict__ inv,
+                                                              float* __restrict__ out) {
+    constexpr int NT = OH * OD, KT = kMlaDKT, RU = OD / 8, NV = KT * RU / NT, NP = OH * KT / NT;
+    pdl_wait();
+    pdl_trigger();
+    const int dc = blockIdx.x, hg = blockIdx.y, t = blockIdx.z;
+    const int hl = threadIdx.x / OD, dl = threadIdx.x % OD;
+    const int h = hg * OH + hl, d = dc * OD + dl;
+    const int n = sel != nullptr ? nsel[t] : pos0 + t + 1;
+    const int nk = min(n, kMlaKeys);
+    __shared__ __align__(16) uint16_t vt[2][KT * OD];
+    __shared__ float pt[2][OH * KT];
+    __shared__ int keys[kMlaKeys];
+    for (int j = threadIdx.x; j < nk; j += NT) keys[j] = sel != nullptr ? sel[(size_t) t * sel_stride + j] : j;
+    __syncthreads();
+    const float* Pt = P + ((size_t) t * H + hg * OH) * ks;
+    uint4 rv[NV];
+    float rp[NP];
+    auto gload = [&](int b) {   // (the next tile into registers, while this one's chain runs)
+        const int nb = min(KT, nk - b);
+#pragma unroll
+        for (int u = 0; u < NV; ++u) {
+            const int i = threadIdx.x + u * NT, r = i / RU, c = i - r * RU;
+            rv[u] = r < nb ? ((const uint4*) (cache + (size_t) keys[b + r] * kMlaDRow + dc * OD))[c] : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int u = 0; u < NP; ++u) {
+            const int i = threadIdx.x + u * NT, hh = i / KT, k = i - hh * KT;
+            rp[u] = k < nb ? Pt[(size_t) hh * ks + b + k] : 0.0f;
+        }
+    };
+    auto sstore = [&](int bf) {
+#pragma unroll
+        for (int u = 0; u < NV; ++u) ((uint4*) vt[bf])[threadIdx.x + u * NT] = rv[u];
+#pragma unroll
+        for (int u = 0; u < NP; ++u) pt[bf][threadIdx.x + u * NT] = rp[u];
+    };
+    float a = 0.0f;
+    if (nk > 0) {
+        gload(0);
+        sstore(0);
+    }
+    __syncthreads();
+    int bf = 0;
+    for (int b = 0; b < nk; b += KT) {
+        const int nb = min(KT, nk - b);
+        const bool more = b + KT < nk;
+        if (more) gload(b + KT);
+        const float* ph = pt[bf] + hl * KT;
+        const uint16_t* vb = vt[bf] + dl;
+        if (nb == KT) {
+#pragma unroll 16
+            for (int k = 0; k < KT; ++k) a = fmaf(ph[k], bf16f(vb[k * OD]), a);
+        } else
+            for (int k = 0; k < nb; ++k) a = fmaf(ph[k], bf16f(vb[k * OD]), a);
+        if (more) sstore(bf ^ 1);
+        __syncthreads();
+        bf ^= 1;
+    }
+    out[((size_t) t * H + h) * kMlaDKvl + d] = a * inv[t * H + h];
+}
+
 // ERNIE-5.5's MLA attention on RDNA 3 / 4's matrix cores (DS4_MLA_WMMA=0: the kernel above): sparse_attn_wmma_kernel's
 // scheme - 16 heads of one query a block, each tile of 16 key rows staged once as BF16 (the cache's rows as they are),
 // the query and the probabilities each a BF16 high and low part (two products: ~16 bits of mantissa), the online
@@ -6313,7 +6491,8 @@ void mla_absorb(const float* q, const uint16_t* wuk, int T, int H, int nope, int
     if (T > 0 && nope <= 512) pdl_launch(mla_absorb_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, q, wuk, H, nope, rope, kvl, qa);
 }
 bool mla_attn(const float* qa, const uint16_t* cache, int T, int H, int kvl, int rope, int pos0, const int* sel,
-              int sel_stride, const int* nsel, int max_keys, const float* sink, float scale, float* out, cudaStream_t s) {
+              int sel_stride, const int* nsel, int max_keys, const float* sink, float scale, float* out, cudaStream_t s,
+              float* scratch, size_t scratch_n) {
     if (T <= 0) return true;
     if (max_keys > kMlaKeys || kvl + rope > 640 || kvl > 512) {
         std::fprintf(stderr, "ds4 mla_attn: %d keys of %d + %d not covered\n", max_keys, kvl, rope);
@@ -6326,6 +6505,32 @@ bool mla_attn(const float* qa, const uint16_t* cache, int T, int H, int kvl, int
         if (!said.exchange(true)) std::fprintf(stderr, "ds4: ERNIE-5.5's MLA attention on the matrix cores (DS4_MLA_WMMA=0: off)\n");
         pdl_launch(mla_attn_wmma_kernel, dim3((unsigned) (H / 16), (unsigned) T), kThreads, 0, s, qa, cache, H, pos0, sel,
                    sel_stride, nsel, sink, scale, out);
+        return true;
+    }
+    // (local, backlog B6) a decode window's: the three-kernel split, the same bits - its shapes c/mlabench's quickest
+    // (one row: 16-key score tiles, 4 heads x 32 dims an out block; more: 32-key tiles, 4 x 64)
+    static const bool dec_off = std::getenv("DS4_MLA_DEC") != nullptr && std::atoi(std::getenv("DS4_MLA_DEC")) == 0;
+    const int mk = std::min(max_keys, kMlaKeys), ks = (mk + 63) & ~63;
+    if (!dec_off && scratch != nullptr && T <= kAttnScratchT && kvl == kMlaDKvl && kvl + rope == kMlaDRow &&
+        H % kMlaDHG == 0 && mk >= kMlaDecMin && (size_t) T * H * ((size_t) ks + 1) <= scratch_n) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "ds4: ERNIE-5.5's MLA decode attention in three kernels, the same bits (DS4_MLA_DEC=0: off)\n");
+        float* S = scratch;
+        float* inv = scratch + (size_t) T * H * ks;
+        const dim3 gs((unsigned) (H / kMlaDHG), (unsigned) cdiv(mk, kMlaDChunk), (unsigned) T);
+        if (T == 1)
+            pdl_launch(mla_dec_score_kernel<16>, gs, 256, 0, s, qa, cache, H, pos0, sel, sel_stride, nsel, ks, scale, S);
+        else
+            pdl_launch(mla_dec_score_kernel<32>, gs, 256, 0, s, qa, cache, H, pos0, sel, sel_stride, nsel, ks, scale, S);
+        pdl_launch(mla_dec_soft_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, H, pos0, nsel, sel != nullptr ? 1 : 0,
+                   ks, sink, S, inv);
+        if (T == 1)
+            pdl_launch(mla_dec_out_kernel<4, 32>, dim3((unsigned) (kMlaDKvl / 32), (unsigned) (H / 4), (unsigned) T), 128, 0,
+                       s, cache, H, pos0, sel, sel_stride, nsel, ks, (const float*) S, (const float*) inv, out);
+        else
+            pdl_launch(mla_dec_out_kernel<4, 64>, dim3((unsigned) (kMlaDKvl / 64), (unsigned) (H / 4), (unsigned) T), 256, 0,
+                       s, cache, H, pos0, sel, sel_stride, nsel, ks, (const float*) S, (const float*) inv, out);
         return true;
     }
     pdl_launch(mla_attn_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, qa, cache, H, kvl, rope, pos0, sel, sel_stride,
