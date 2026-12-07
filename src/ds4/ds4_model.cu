@@ -877,6 +877,9 @@ struct Chunk {
     size_t pre_pick_n = 0;
     int pre_pick_il = -1, pre_pick_k = -1, pre_pick_T = 0;
     long long pre_copies = 0, pre_hits = 0, pre_layers = 0;
+    std::thread pre_th;   // (the early copies' staging and queueing: joined before the layer's own copies)
+    std::string pre_err;
+    bool pre_bad = false;
     // in place (file_experts): each streamed expert's file region read into pinned staging (ring_n slots of
     // stage_stride bytes, a part's slots free again once its `filled` copies are done) by the readers, in parallel,
     // and DMA'd from there - a copy from the files' pages goes through the driver's staging, one thread at ~1.3 GB/s
@@ -6859,6 +6862,22 @@ struct Model::Impl {
             return e == nullptr || std::atoi(e) != 0 ? 1 : 0;
         }()};
         return v;
+    }
+    // DS4_PREGATE_ROWS=s (default 4): the guess routes every s-th row of the chunk (1: every row)
+    static int pregate_step() {
+        static const int n = [] {
+            const char* v = ds4_env("DS4_PREGATE_ROWS");
+            return v != nullptr ? std::max(1, std::atoi(v)) : 4;
+        }();
+        return n;
+    }
+    static bool pregate_join(Chunk& c, std::string& err) {   // (the staging thread's end; its error, once)
+        if (c.pre_th.joinable()) c.pre_th.join();
+        if (!c.pre_bad) return true;
+        c.pre_bad = false;
+        c.pre_il = -1;
+        err = c.pre_err;
+        return false;
     }
     static int pregate_n_live() { return std::min(pregate_slots(), pregate_live().load(std::memory_order_relaxed)); }
     static bool pregate_plan() { return pregate_plan_live().load(std::memory_order_relaxed) != 0; }
@@ -20684,14 +20703,14 @@ struct Model::Impl {
     }
     // (DS4_PREGATE_SLOTS) n's routers on c.x's T rows, their picks into dst (pinned) - queued, read after the
     // layer's own routing wait; scratch as pregate_route
-    bool pregate_route_to(Dev& d, Chunk& c, Layer& n, int T, int* dst, std::string& err) {
+    bool pregate_route_to(Dev& d, Chunk& c, Layer& n, const float* x, int T, int* dst, std::string& err) {
         cudaStream_t s = d.st;
         if ((size_t) T * 1024 > ernie_gate_rows((size_t) c.A)) {
             err = "ERNIE-5.5: the second router's logits do not fit the slab's gate rows";
             return false;
         }
-        gemv_f32(n.gate_w, c.x, n.n_exp, g.dim, T, c.glog, 1024, s);
-        gemv_f32(n.gate_w1, c.x, n.n_exp, g.dim, T, c.e_gate, 1024, s);
+        gemv_f32(n.gate_w, x, n.n_exp, g.dim, T, c.glog, 1024, s);
+        gemv_f32(n.gate_w1, x, n.n_exp, g.dim, T, c.e_gate, 1024, s);
         ernie_route(c.glog, c.e_gate, 1024, n.gate_bias, n.e_scale, n.n_exp, n.k_exp, g.norm_topk, T, c.e_sel, c.e_qa,
                     kErniePicks, s);
         CK(cudaMemcpyAsync(dst, c.e_sel, (size_t) T * kErniePicks * 4, cudaMemcpyDeviceToHost, s));
@@ -20716,6 +20735,7 @@ struct Model::Impl {
         std::sort(cand.begin(), cand.end());
         const int n = std::min({(int) cand.size(), c.pre_cap, pregate_n_live()});
         if (n <= 0) return true;
+        if (!pregate_join(c, err)) return false;
         if (c.pre_ring == nullptr) {   // (here, not beside the ring: the VRAM experts placed as without the slots)
             if (!dalloc(d, c.pre_ring, (size_t) c.pre_cap * c.ring_stride, err, nullptr, DeviceInit::uninitialized))
                 return false;
@@ -20726,7 +20746,6 @@ struct Model::Impl {
         }
         if (c.pre_stage == nullptr && !halloc(c.pre_stage, (size_t) c.pre_cap * c.stage_stride, err)) return false;
         if (c.pre_ev == nullptr) CK(cudaEventCreateWithFlags(&c.pre_ev, cudaEventDisableTiming));
-        if (c.pre_ev_set) CK(cudaEventSynchronize(c.pre_ev));   // (the last layer's early copies out of the staging)
         c.pre_e.resize((size_t) n);
         c.pre_slot.assign((size_t) ne, -1);
         bool staged = false;
@@ -20735,25 +20754,40 @@ struct Model::Impl {
             c.pre_slot[(size_t) cand[(size_t) i].second] = i;
             staged = staged || stage_needed(N0, cand[(size_t) i].second);
         }
-        if (staged) {
-            std::atomic<bool> bad{false};
-            c.readers->run(n, [&](int i) {
-                if (!stage_streamed(N0, mi, c.pre_e[(size_t) i], c.pre_stage + (size_t) i * c.stage_stride, nullptr))
-                    bad.store(true);
-            });
-            if (bad.load()) {
-                err = "reading layer " + std::to_string(N0.il) + "'s experts for its early copies failed";
-                return false;
+        tl_mark(c, nullptr, k, N0.il, -1, 'q');   // (DS4_STREAM_TL: the early copies handed to their thread)
+        const bool wait_prev = c.pre_ev_set;
+        c.pre_bad = false;
+        // (the staging and the copies on their own thread: the next layer's attention, when the CPU lane is idle, not
+        //  the CPU share and the host's wait for it; joined before this layer's own copies, the slots' order on cs kept)
+        c.pre_th = std::thread([this, cp = &c, dev = d.id, mi, lp = &N0, n, staged, wait_prev] {
+            Chunk& c = *cp;
+            std::string e2;
+            bool ok = cudaSetDevice(dev) == cudaSuccess;
+            if (ok && wait_prev) ok = cudaEventSynchronize(c.pre_ev) == cudaSuccess;   // (the last ones out of staging)
+            if (ok && staged) {
+                std::atomic<bool> bad{false};
+                c.readers->run(n, [&](int i) {
+                    if (!stage_streamed(*lp, mi, c.pre_e[(size_t) i], c.pre_stage + (size_t) i * c.stage_stride, nullptr))
+                        bad.store(true);
+                });
+                if (bad.load()) {
+                    ok = false;
+                    e2 = "reading layer " + std::to_string(lp->il) + "'s experts for its early copies failed";
+                }
             }
-        }
-        tl_mark(c, c.cs, k, N0.il, -1, 'q');   // (DS4_STREAM_TL: the early copies start)
-        for (int i = 0; i < n; ++i)
-            if (!copy_streamed(N0, mi, c.pre_e[(size_t) i], staged ? c.pre_stage + (size_t) i * c.stage_stride : nullptr,
-                               c.pre_ring + (size_t) i * c.ring_stride, c.cs, err, false))
-                return false;
-        CK(cudaEventRecord(c.pre_ev, c.cs));
+            for (int i = 0; ok && i < n; ++i)
+                ok = copy_streamed(*lp, mi, c.pre_e[(size_t) i], staged ? c.pre_stage + (size_t) i * c.stage_stride : nullptr,
+                                   c.pre_ring + (size_t) i * c.ring_stride, c.cs, e2, false);
+            if (ok && cudaEventRecord(c.pre_ev, c.cs) != cudaSuccess) {
+                ok = false;
+                e2 = "cudaEventRecord (the early copies)";
+            }
+            if (!ok) {
+                c.pre_err = e2.empty() ? std::string("the early copies failed") : e2;
+                c.pre_bad = true;
+            }
+        });
         c.pre_ev_set = true;
-        tl_mark(c, c.cs, k, N0.il, -1, 'Q');   // (DS4_STREAM_TL: the early copies done)
         c.pre_il = N0.il;
         c.pre_k = k;
         c.pre_copies += n;
@@ -20883,10 +20917,17 @@ struct Model::Impl {
             (size_t) L0.il + 1 < L.size()) {   // (DS4_PREGATE_SLOTS: guess B for the next layer's early copies)
             Layer& N0 = L[(size_t) L0.il + 1];
             if (!N0.mtp && N0.n_exp > 0 && N0.nm == L0.nm && member(N0, mi).dev == l.dev && !N0.host_list.empty()) {
-                if (!pcpu_grow(c.pre_pick, c.pre_pick_n, (size_t) T * kErniePicks * 4, err) ||
-                    !pregate_route_to(d, c, member(N0, mi), T, c.pre_pick, err))
+                const int st = pregate_step(), Ts = (T + st - 1) / st;
+                const float* xg = c.x;
+                if (st > 1) {   // (DS4_PREGATE_ROWS: every st-th row, gathered into c.acc - free until its zeroing below)
+                    CK(cudaMemcpy2DAsync(c.acc, (size_t) g.dim * 4, c.x, (size_t) st * g.dim * 4, (size_t) g.dim * 4,
+                                         (size_t) Ts, cudaMemcpyDeviceToDevice, s));
+                    xg = c.acc;
+                }
+                if (!pcpu_grow(c.pre_pick, c.pre_pick_n, (size_t) Ts * kErniePicks * 4, err) ||
+                    !pregate_route_to(d, c, member(N0, mi), xg, Ts, c.pre_pick, err))
                     return false;
-                c.pre_pick_il = N0.il, c.pre_pick_k = wp.k, c.pre_pick_T = T;
+                c.pre_pick_il = N0.il, c.pre_pick_k = wp.k, c.pre_pick_T = Ts;
             }
         }
         ernie_dup_rows(c.sg, E, T, c.x, s);   // (the latent rows twice, F32 and FP16: the sets' inputs)
@@ -20932,6 +20973,7 @@ struct Model::Impl {
             // (local, DS4_PREFILL_CPU on an ERNIE TP group: tpc_plan's share - the fewest-row CPU-lane experts in tail
             //  slots, the lead's CPU lane computing them whole from its RAM copy on the 2T latent rows, added into
             //  c.acc once by the lead before the pair sum and the group's all-reduce; the stream skips their slots)
+            if (!pregate_join(c, err)) return false;   // (DS4_PREGATE_SLOTS: the early copies queued before these)
             std::vector<int> b2;
             if (L0.nm > 1 && !tpc_plan(d, c, L0, l, mi, T, S, wp.k, b, b2, err, T2, KK, E)) return false;
             struct TpcJoin {   // (an error return with the lane's thread still running: joined, not left to terminate)
@@ -20985,12 +21027,13 @@ struct Model::Impl {
             }
             if (!run_vram(d, c, L0, l, l, bb.data(), v_done, L0.pv_n, T2, err)) return false;
             tl_mark(c, s, wp.k, L0.il, -1, 'v');
-            if (c.pre_pick_il == L0.il + 1 && c.pre_pick_k == wp.k && !pregate_early(d, c, mi, wp.k, err)) return false;
             if (tpc) {
                 if (!pcpu_finish(d, c, l, T, err, T2, KK, E)) return false;   // (the lead's: once)
                 tl_mark(c, s, wp.k, L0.il, -1, 'F');
                 CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (as planned)
             }
+            // (DS4_PREGATE_SLOTS: the next layer's early copies - after the CPU share, off this thread)
+            if (c.pre_pick_il == L0.il + 1 && c.pre_pick_k == wp.k && !pregate_early(d, c, mi, wp.k, err)) return false;
         }
         // the two rows of each token summed, latent_norm, fc2, + the shared expert
         ernie_pair_sum(c.acc, E, T, c.sg, s);
@@ -22061,6 +22104,7 @@ struct Model::Impl {
         } ra_join{ra_stop, ra};
         ring_step_refresh(d.id);   // (DS4_RING_STEP_FILE)
         pregate_refresh(d.id);   // (DS4_PREGATE_FILE)
+        if (std::string e2; !pregate_join(c, e2)) std::fprintf(stderr, "ds4: CUDA%d early copies: %s\n", d.id, e2.c_str());
         c.pre_il = c.pre_pick_il = -1;
         tl_begin(d, c, std::accumulate(run.T.begin(), run.T.end(), 0));   // (DS4_STREAM_TL)
         if (!copy_ahead(d, c, S, di, err)) return false;
@@ -22339,6 +22383,7 @@ struct Model::Impl {
                 if (e) cudaEventDestroy(e);
         }
         tl_end(d, c, std::accumulate(run.T.begin(), run.T.end(), 0));   // (DS4_STREAM_TL)
+        if (std::string e2; !pregate_join(c, e2)) std::fprintf(stderr, "ds4: CUDA%d early copies: %s\n", d.id, e2.c_str());
         if (c.pre_layers > 0) {   // (DS4_PREGATE_SLOTS)
             std::fprintf(stderr, "DS4_PREGATE_RUN gpu=%d tokens=%d n=%d plan=%d layers=%lld copies=%lld hits=%lld\n", d.id,
                          std::accumulate(run.T.begin(), run.T.end(), 0), pregate_n_live(), pregate_plan() ? 1 : 0,
