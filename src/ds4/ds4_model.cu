@@ -6241,10 +6241,10 @@ struct Model::Impl {
                     c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
                 }
                 if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
-                if (pregate_slots() > 0 && g.ernie) {   // (DS4_PREGATE_SLOTS)
-                    if (!dalloc(d, c.pre_ring, (size_t) pregate_slots() * stride, err)) return false;
+                if (pregate_slots() > 0 && g.ernie) {   // (DS4_PREGATE_SLOTS: allocated at the first use - pregate_early)
                     c.pre_cap = pregate_slots();
-                    std::fprintf(stderr, "ds4: CUDA%d early copies (DS4_PREGATE_SLOTS): %d slots of %.1f MB (%.0f MB)\n",
+                    std::fprintf(stderr, "ds4: CUDA%d early copies (DS4_PREGATE_SLOTS): %d slots of %.1f MB (%.0f MB) at the "
+                                         "first chunked pass, after the experts' placement\n",
                                  d.id, c.pre_cap, stride / 1048576.0, (double) c.pre_cap * stride / 1048576.0);
                 }
                 if (pcpu_cfg().on && !pcpu_cfg().exp_set) {   // (DS4_PREFILL_CPU: a streamed expert's time by this link)
@@ -20716,6 +20716,14 @@ struct Model::Impl {
         std::sort(cand.begin(), cand.end());
         const int n = std::min({(int) cand.size(), c.pre_cap, pregate_n_live()});
         if (n <= 0) return true;
+        if (c.pre_ring == nullptr) {   // (here, not beside the ring: the VRAM experts placed as without the slots)
+            if (!dalloc(d, c.pre_ring, (size_t) c.pre_cap * c.ring_stride, err, nullptr, DeviceInit::uninitialized))
+                return false;
+            size_t fr = 0, tot = 0;
+            CK(mem_info(&fr, &tot));
+            std::fprintf(stderr, "ds4: CUDA%d early copies' %d slots allocated (%.0f MB); %zu MiB free\n", d.id, c.pre_cap,
+                         (double) c.pre_cap * c.ring_stride / 1048576.0, fr >> 20);
+        }
         if (c.pre_stage == nullptr && !halloc(c.pre_stage, (size_t) c.pre_cap * c.stage_stride, err)) return false;
         if (c.pre_ev == nullptr) CK(cudaEventCreateWithFlags(&c.pre_ev, cudaEventDisableTiming));
         if (c.pre_ev_set) CK(cudaEventSynchronize(c.pre_ev));   // (the last layer's early copies out of the staging)
