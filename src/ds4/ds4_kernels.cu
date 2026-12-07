@@ -5878,6 +5878,21 @@ __global__ void __launch_bounds__(OH * OD) mla_dec_out_kernel(const uint16_t* __
     out[((size_t) t * H + h) * kMlaDKvl + d] = a * inv[t * H + h];
 }
 
+// (B6, DS4_MLA_DEC_CHECK=1) res = whether a and b differ anywhere, bit for bit: one block
+__global__ void __launch_bounds__(1024) mla_dec_cmp_kernel(const float* __restrict__ a, const float* __restrict__ b, int n,
+                                                           int* __restrict__ res) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ int bad;
+    if (threadIdx.x == 0) bad = 0;
+    __syncthreads();
+    int mine = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) mine |= __float_as_uint(a[i]) != __float_as_uint(b[i]);
+    if (mine) atomicOr(&bad, 1);
+    __syncthreads();
+    if (threadIdx.x == 0) *res = bad;
+}
+
 // ERNIE-5.5's MLA attention on RDNA 3 / 4's matrix cores (DS4_MLA_WMMA=0: the kernel above): sparse_attn_wmma_kernel's
 // scheme - 16 heads of one query a block, each tile of 16 key rows staged once as BF16 (the cache's rows as they are),
 // the query and the probabilities each a BF16 high and low part (two products: ~16 bits of mantissa), the online
@@ -6531,6 +6546,28 @@ bool mla_attn(const float* qa, const uint16_t* cache, int T, int H, int kvl, int
         else
             pdl_launch(mla_dec_out_kernel<4, 64>, dim3((unsigned) (kMlaDKvl / 64), (unsigned) (H / 4), (unsigned) T), 256, 0,
                        s, cache, H, pos0, sel, sel_stride, nsel, ks, (const float*) S, (const float*) inv, out);
+        // DS4_MLA_DEC_CHECK=1: the one-block kernel again into the scratch past inv, the two compared on the GPU, the
+        // stream synchronized (as the untrimmed sparse path's own sync after this call) - the calls (the sparse path's
+        // among them) and the ones that differed, every 256 calls and at each difference
+        static const bool chk = std::getenv("DS4_MLA_DEC_CHECK") != nullptr && std::atoi(std::getenv("DS4_MLA_DEC_CHECK")) != 0;
+        if (chk && (size_t) T * H * ((size_t) ks + 1 + (size_t) kvl) + 1 <= scratch_n) {
+            float* ref = inv + (size_t) T * H;
+            int* res = (int*) (ref + (size_t) T * H * kvl);
+            pdl_launch(mla_attn_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, qa, cache, H, kvl, rope, pos0, sel,
+                       sel_stride, nsel, sink, scale, ref);
+            pdl_launch(mla_dec_cmp_kernel, dim3(1u), dim3(1024u), 0, s, (const float*) out, (const float*) ref, T * H * kvl, res);
+            int bad = 0;
+            if (cudaMemcpyAsync(&bad, res, sizeof bad, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+                cudaStreamSynchronize(s) == cudaSuccess) {
+                static std::atomic<long long> calls{0}, nsparse{0}, nbad{0};
+                const long long c = ++calls, sp = sel != nullptr ? ++nsparse : nsparse.load();
+                const long long b = bad != 0 ? ++nbad : nbad.load();
+                if (bad != 0 || (c & 255) == 0)
+                    std::fprintf(stderr, "ds4: MLA decode check: %lld calls (%lld sparse), %lld differed%s (this one T %d, %s, "
+                                 "%d keys at most)\n", c, sp, b, bad != 0 ? " - this one" : "", T,
+                                 sel != nullptr ? "sparse" : "dense", mk);
+            }
+        }
         return true;
     }
     pdl_launch(mla_attn_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, qa, cache, H, kvl, rope, pos0, sel, sel_stride,
