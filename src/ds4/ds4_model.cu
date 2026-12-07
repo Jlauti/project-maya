@@ -863,6 +863,20 @@ struct Chunk {
     double tl_h0 = 0;
     bool tl_on = false;
     bool spec_said = false;   // (the log's line once: the ring's first batches before a layer's routing, run_dev_chunks)
+    // (local, DS4_PREGATE_SLOTS, ERNIE D2: copies started before a layer's routing - pre_cap VRAM slots of ring_stride
+    //  and pinned staging of stage_stride each; pre_e the experts in them for layer pre_il of chunk pre_k, pre_slot an
+    //  expert's slot or -1; pre_pick the guess's picks (T rows of kErniePicks) for layer pre_pick_il of chunk pre_pick_k)
+    uint8_t* pre_ring = nullptr;
+    uint8_t* pre_stage = nullptr;
+    int pre_cap = 0;
+    std::vector<int> pre_e, pre_slot;
+    int pre_il = -1, pre_k = -1;
+    cudaEvent_t pre_ev = nullptr;   // (the early copies' last: their staging free again)
+    bool pre_ev_set = false;
+    int* pre_pick = nullptr;
+    size_t pre_pick_n = 0;
+    int pre_pick_il = -1, pre_pick_k = -1, pre_pick_T = 0;
+    long long pre_copies = 0, pre_hits = 0, pre_layers = 0;
     // in place (file_experts): each streamed expert's file region read into pinned staging (ring_n slots of
     // stage_stride bytes, a part's slots free again once its `filled` copies are done) by the readers, in parallel,
     // and DMA'd from there - a copy from the files' pages goes through the driver's staging, one thread at ~1.3 GB/s
@@ -6227,6 +6241,12 @@ struct Model::Impl {
                     c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
                 }
                 if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
+                if (pregate_slots() > 0 && g.ernie) {   // (DS4_PREGATE_SLOTS)
+                    if (!dalloc(d, c.pre_ring, (size_t) pregate_slots() * stride, err)) return false;
+                    c.pre_cap = pregate_slots();
+                    std::fprintf(stderr, "ds4: CUDA%d early copies (DS4_PREGATE_SLOTS): %d slots of %.1f MB (%.0f MB)\n",
+                                 d.id, c.pre_cap, stride / 1048576.0, (double) c.pre_cap * stride / 1048576.0);
+                }
                 if (pcpu_cfg().on && !pcpu_cfg().exp_set) {   // (DS4_PREFILL_CPU: a streamed expert's time by this link)
                     c.pc_link = link_h2d(d);
                     double lo = 0, hi = 0;
@@ -6808,6 +6828,55 @@ struct Model::Impl {
         }();
         return n;
     }
+    // DS4_PREGATE_SLOTS=n (local, ERNIE D2, ledger ap; unset or 0: none, as before): n VRAM slots a device (and pinned
+    // staging) for copies started before a layer's routing. A chunked pass's link idles from a layer's last copy
+    // through its tail, the next layer's attention, shared expert and routing (ledger ak), because the stream copies
+    // only what the routing picked. Here the previous layer's FFN input through this layer's routers (guess B of
+    // DS4_PREGATE_STATS) names the experts most rows will pick; the most-picked n of the layer's CPU-lane experts are
+    // copied into these slots right behind the previous layer's copies; once the routing is known, each one picked goes
+    // into its ring slot from here, on the device - the same bytes in the same slots, batches and sums.
+    // DS4_PREGATE_N=n: at most n a layer (default: the slots). DS4_PREGATE_PLAN=1 (default 1): the CPU share (tpc_plan)
+    // leaves the early-copied experts it picks to the GPU and plans the rest - its experts change, so not bit-exact
+    // against unset; 0: the share as before, the same bits. DS4_PREGATE_FILE=path: "n [plan]" read at each chunked
+    // pass's start (tests: an A/B inside one start; n 0 = none, as before)
+    static int pregate_slots() {
+        static const int n = [] {
+            const char* v = ds4_env("DS4_PREGATE_SLOTS");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        }();
+        return n;
+    }
+    static std::atomic<int>& pregate_live() {
+        static std::atomic<int> v{[] {
+            const char* e = ds4_env("DS4_PREGATE_N");
+            return e != nullptr ? std::max(0, std::atoi(e)) : pregate_slots();
+        }()};
+        return v;
+    }
+    static std::atomic<int>& pregate_plan_live() {
+        static std::atomic<int> v{[] {
+            const char* e = ds4_env("DS4_PREGATE_PLAN");
+            return e == nullptr || std::atoi(e) != 0 ? 1 : 0;
+        }()};
+        return v;
+    }
+    static int pregate_n_live() { return std::min(pregate_slots(), pregate_live().load(std::memory_order_relaxed)); }
+    static bool pregate_plan() { return pregate_plan_live().load(std::memory_order_relaxed) != 0; }
+    static void pregate_refresh(int dev) {
+        static const char* f = ds4_env("DS4_PREGATE_FILE");
+        if (f == nullptr) return;
+        int v = 0, pl = pregate_plan() ? 1 : 0;
+        if (FILE* fp = std::fopen(f, "r")) {
+            if (std::fscanf(fp, "%d", &v) != 1) v = 0;
+            int x = 0;
+            if (std::fscanf(fp, "%d", &x) == 1) pl = x != 0 ? 1 : 0;
+            std::fclose(fp);
+        }
+        v = std::max(0, v);
+        const int old = pregate_live().exchange(v), oldp = pregate_plan_live().exchange(pl);
+        if (old != v || oldp != pl)
+            std::fprintf(stderr, "ds4: DS4_PREGATE_N %d plan %d (DS4_PREGATE_FILE, CUDA%d)\n", v, pl, dev);
+    }
     // DS4_PREGATE_STATS=1 (local, ERNIE D2; unset or 0: nothing computed, as before): on ERNIE's chunked passes the
     // lead also routes two guesses of each layer's picks (Streamer::PgCount) and prints, a run, how many of the experts
     // the stream then copied each guess named and how many it named that the stream did not copy (DS4_PREGATE); 2: a
@@ -6948,6 +7017,12 @@ struct Model::Impl {
             const int half = (int) (S.cp % P);
             const Layer& l0 = L[(size_t) bt.il];
             // Preserve the original virtual slots, batches and accumulation order.
+            // (DS4_PREGATE_SLOTS: an expert copied before the routing - from its early slot, on the device)
+            const bool pre_on = c.pre_il == bt.il && c.pre_k == bt.k && skip_unpicked && bt.il == S.routed_layer &&
+                                bt.k == S.routed_chunk && !c.pre_slot.empty();
+            const auto pre_at = [&](int i) {
+                return pre_on ? c.pre_slot[(size_t) l0.host_list[(size_t) (bt.j0 + i)]] : -1;
+            };
             const auto picked = [&](int i) {
                 if (!skip_unpicked || bt.il != S.routed_layer || bt.k != S.routed_chunk) return true;
                 const size_t v = (size_t) l0.pv_n + bt.j0 + i;   // (the streamed ones' virtual slots: from pv_n - slots lent
@@ -6971,6 +7046,7 @@ struct Model::Impl {
                 std::atomic<bool> bad{false};
                 c.readers->run(bt.n, [&](int i) {
                     if (!picked(i)) return;   // (DS4_SKIP_UNPICKED: an expert no token routed to)
+                    if (pre_at(i) >= 0) return;   // (DS4_PREGATE_SLOTS: on the device already)
                     if (!stage_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb + (size_t) i * c.stage_stride,
                                         pool[(size_t) i]))
                         bad.store(true);
@@ -6985,6 +7061,12 @@ struct Model::Impl {
                 if (!picked(i)) { ++S.skipped; continue; }
                 if (skip_unpicked) ++S.copied;
                 uint8_t* dst = c.ring + ((size_t) half * (c.ring_n / P) + i) * c.ring_stride;
+                if (const int pa = pre_at(i); pa >= 0) {   // (DS4_PREGATE_SLOTS)
+                    CK(cudaMemcpyAsync(dst, c.pre_ring + (size_t) pa * c.ring_stride, unit(member(l0, mi)),
+                                       cudaMemcpyDeviceToDevice, c.cs));
+                    ++c.pre_hits;
+                    continue;
+                }
                 if (!copy_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb != nullptr ? sb + (size_t) i * c.stage_stride
                                                                                              : nullptr,
                                    dst, c.cs, err, pool[(size_t) i] != nullptr))
@@ -7850,10 +7932,12 @@ struct Model::Impl {
         if (n_vs + nh + 1 > 2048) return true;   // (c.bounds / bounds_pin hold 2048)
         const int* vs = l.vs_pin;
         std::vector<std::pair<int, int>> cand;   // (rows, expert)
+        // (DS4_PREGATE_PLAN: an expert already copied before the routing costs the link nothing - the GPU's)
+        const bool pre_plan = pregate_plan() && c.pre_il == L0.il && c.pre_k == k && !c.pre_slot.empty();
         for (int e : L0.host_list) {
             const int v = vs[e];
             const int r = b[(size_t) v + 1] - b[(size_t) v];
-            if (r > 0) cand.push_back({r, e});
+            if (r > 0 && !(pre_plan && c.pre_slot[(size_t) e] >= 0)) cand.push_back({r, e});
         }
         std::sort(cand.begin(), cand.end());
         const Layer& lead = member(L0, 0);
@@ -20598,6 +20682,77 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(s));
         return true;
     }
+    // (DS4_PREGATE_SLOTS) n's routers on c.x's T rows, their picks into dst (pinned) - queued, read after the
+    // layer's own routing wait; scratch as pregate_route
+    bool pregate_route_to(Dev& d, Chunk& c, Layer& n, int T, int* dst, std::string& err) {
+        cudaStream_t s = d.st;
+        if ((size_t) T * 1024 > ernie_gate_rows((size_t) c.A)) {
+            err = "ERNIE-5.5: the second router's logits do not fit the slab's gate rows";
+            return false;
+        }
+        gemv_f32(n.gate_w, c.x, n.n_exp, g.dim, T, c.glog, 1024, s);
+        gemv_f32(n.gate_w1, c.x, n.n_exp, g.dim, T, c.e_gate, 1024, s);
+        ernie_route(c.glog, c.e_gate, 1024, n.gate_bias, n.e_scale, n.n_exp, n.k_exp, g.norm_topk, T, c.e_sel, c.e_qa,
+                    kErniePicks, s);
+        CK(cudaMemcpyAsync(dst, c.e_sel, (size_t) T * kErniePicks * 4, cudaMemcpyDeviceToHost, s));
+        return true;
+    }
+    // (DS4_PREGATE_SLOTS) layer pre_pick_il's early copies on member mi's device, queued on the copy stream behind the
+    // previous layer's: its CPU-lane experts by the guess's rows, most first (then by index), at most the live n
+    bool pregate_early(Dev& d, Chunk& c, int mi, int k, std::string& err) {
+        Layer& N0 = L[(size_t) c.pre_pick_il];
+        const int ne = N0.n_exp, K = member(N0, mi).k_exp, T = c.pre_pick_T;
+        c.pre_pick_il = -1;
+        c.pre_il = -1;
+        std::vector<int> gr((size_t) ne, 0);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < K; ++i) {
+                const int e = c.pre_pick[(size_t) t * kErniePicks + i];
+                if (e >= 0 && e < ne) ++gr[(size_t) e];
+            }
+        std::vector<std::pair<int, int>> cand;   // (-rows, expert)
+        for (int e : N0.host_list)
+            if (gr[(size_t) e] > 0) cand.push_back({-gr[(size_t) e], e});
+        std::sort(cand.begin(), cand.end());
+        const int n = std::min({(int) cand.size(), c.pre_cap, pregate_n_live()});
+        if (n <= 0) return true;
+        if (c.pre_stage == nullptr && !halloc(c.pre_stage, (size_t) c.pre_cap * c.stage_stride, err)) return false;
+        if (c.pre_ev == nullptr) CK(cudaEventCreateWithFlags(&c.pre_ev, cudaEventDisableTiming));
+        if (c.pre_ev_set) CK(cudaEventSynchronize(c.pre_ev));   // (the last layer's early copies out of the staging)
+        c.pre_e.resize((size_t) n);
+        c.pre_slot.assign((size_t) ne, -1);
+        bool staged = false;
+        for (int i = 0; i < n; ++i) {
+            c.pre_e[(size_t) i] = cand[(size_t) i].second;
+            c.pre_slot[(size_t) cand[(size_t) i].second] = i;
+            staged = staged || stage_needed(N0, cand[(size_t) i].second);
+        }
+        if (staged) {
+            std::atomic<bool> bad{false};
+            c.readers->run(n, [&](int i) {
+                if (!stage_streamed(N0, mi, c.pre_e[(size_t) i], c.pre_stage + (size_t) i * c.stage_stride, nullptr))
+                    bad.store(true);
+            });
+            if (bad.load()) {
+                err = "reading layer " + std::to_string(N0.il) + "'s experts for its early copies failed";
+                return false;
+            }
+        }
+        tl_mark(c, c.cs, k, N0.il, -1, 'q');   // (DS4_STREAM_TL: the early copies start)
+        for (int i = 0; i < n; ++i)
+            if (!copy_streamed(N0, mi, c.pre_e[(size_t) i], staged ? c.pre_stage + (size_t) i * c.stage_stride : nullptr,
+                               c.pre_ring + (size_t) i * c.ring_stride, c.cs, err, false))
+                return false;
+        CK(cudaEventRecord(c.pre_ev, c.cs));
+        c.pre_ev_set = true;
+        tl_mark(c, c.cs, k, N0.il, -1, 'Q');   // (DS4_STREAM_TL: the early copies done)
+        c.pre_il = N0.il;
+        c.pre_k = k;
+        c.pre_copies += n;
+        ++c.pre_layers;
+        c.stream_bytes += (double) n * (double) unit(member(N0, mi));
+        return true;
+    }
     // (DS4_PREGATE_STATS) guess x's picks against L0's routing in chunk k: b its bounds by l.vs_pin's slots, bb the
     // stream's (the CPU share's b2 when it took some, c.tpc_vs its slots).  p: the guess through the CPU share's own
     // rule (tpc_plan's, on the guessed rows) - what copies started before the routing would have taken
@@ -20715,6 +20870,17 @@ struct Model::Impl {
                 S.pg_il[2] = N0.il, S.pg_k[2] = wp.k, S.pg_T[2] = T;
             }
         }
+        c.pre_pick_il = -1;
+        if (c.pre_cap > 0 && pregate_n_live() > 0 && !c.flow && S.skips(wp.k) && !S.spec(wp.k) &&
+            (size_t) L0.il + 1 < L.size()) {   // (DS4_PREGATE_SLOTS: guess B for the next layer's early copies)
+            Layer& N0 = L[(size_t) L0.il + 1];
+            if (!N0.mtp && N0.n_exp > 0 && N0.nm == L0.nm && member(N0, mi).dev == l.dev && !N0.host_list.empty()) {
+                if (!pcpu_grow(c.pre_pick, c.pre_pick_n, (size_t) T * kErniePicks * 4, err) ||
+                    !pregate_route_to(d, c, member(N0, mi), T, c.pre_pick, err))
+                    return false;
+                c.pre_pick_il = N0.il, c.pre_pick_k = wp.k, c.pre_pick_T = T;
+            }
+        }
         ernie_dup_rows(c.sg, E, T, c.x, s);   // (the latent rows twice, F32 and FP16: the sets' inputs)
         x3::rows_f16(c.x, E, nullptr, T2, E, c.x16, s);
         CK(cudaMemsetAsync(c.acc, 0, (size_t) T2 * E * sizeof(float), s));
@@ -20811,6 +20977,7 @@ struct Model::Impl {
             }
             if (!run_vram(d, c, L0, l, l, bb.data(), v_done, L0.pv_n, T2, err)) return false;
             tl_mark(c, s, wp.k, L0.il, -1, 'v');
+            if (c.pre_pick_il == L0.il + 1 && c.pre_pick_k == wp.k && !pregate_early(d, c, mi, wp.k, err)) return false;
             if (tpc) {
                 if (!pcpu_finish(d, c, l, T, err, T2, KK, E)) return false;   // (the lead's: once)
                 tl_mark(c, s, wp.k, L0.il, -1, 'F');
@@ -21885,6 +22052,8 @@ struct Model::Impl {
             }
         } ra_join{ra_stop, ra};
         ring_step_refresh(d.id);   // (DS4_RING_STEP_FILE)
+        pregate_refresh(d.id);   // (DS4_PREGATE_FILE)
+        c.pre_il = c.pre_pick_il = -1;
         tl_begin(d, c, std::accumulate(run.T.begin(), run.T.end(), 0));   // (DS4_STREAM_TL)
         if (!copy_ahead(d, c, S, di, err)) return false;
         // this device's Engram layers: chunk k's rows read on a helper thread while chunk k - 1 runs (slot k % 2, once
@@ -22162,6 +22331,12 @@ struct Model::Impl {
                 if (e) cudaEventDestroy(e);
         }
         tl_end(d, c, std::accumulate(run.T.begin(), run.T.end(), 0));   // (DS4_STREAM_TL)
+        if (c.pre_layers > 0) {   // (DS4_PREGATE_SLOTS)
+            std::fprintf(stderr, "DS4_PREGATE_RUN gpu=%d tokens=%d n=%d plan=%d layers=%lld copies=%lld hits=%lld\n", d.id,
+                         std::accumulate(run.T.begin(), run.T.end(), 0), pregate_n_live(), pregate_plan() ? 1 : 0,
+                         c.pre_layers, c.pre_copies, c.pre_hits);
+            c.pre_layers = c.pre_copies = c.pre_hits = 0;
+        }
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
         pcpu_report(S.collect_prefill, d.id, c);
         if (!c.flow && S.copied + S.skipped + S.pooled > 0 && std::getenv("DS4_FLOW_STATS") != nullptr)
