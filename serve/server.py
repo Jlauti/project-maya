@@ -507,6 +507,15 @@ def fair_slice_seconds() -> float:
         return 0.0
 
 
+def fair_slice_drain() -> bool:
+    """MAYA_FAIR_SLICE_DRAIN=1: a fair slice on an engine without PAUSE (maya-ds4) STOPs it and goes on reading, as
+    with PAUSE: the tokens it still writes before its DONE go to the client, and the next prompt holds every token the
+    engine's state holds (maya-ds4 with MAYA_DS4_STOP_ROUND: the round in hand), so the engine takes the conversation
+    back whole and reads one token.  Unset: the slice ends where it is, the tokens still on their way are dropped, and
+    the engine goes back to the checkpoint at the prompt's end - the slice's answer is read again."""
+    return os.environ.get("MAYA_FAIR_SLICE_DRAIN", "0").strip() not in ("", "0")
+
+
 class EngineDied(RuntimeError):
     """The engine process ended in the middle of a request (issue #27: on Linux, the out-of-memory killer)."""
 
@@ -5109,6 +5118,10 @@ class Service:
                             # before its DONE go to the client as usual, so the next prompt continues that state
                             self.engine.pause(keep=len(cur) == len(ids))   # its first slice
                             pausing = True
+                        elif getattr(self.engine, "can_stop", False) and fair_slice_drain():
+                            # STOP, and read on to its DONE as with PAUSE (MAYA_FAIR_SLICE_DRAIN)
+                            self.engine.stop()
+                            pausing = True
                         else:
                             cut = True
                             break
@@ -7926,7 +7939,7 @@ class Server(ThreadingHTTPServer):
 
 
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
-              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
+              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_FAIR_SLICE_DRAIN", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
               "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))

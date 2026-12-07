@@ -75,6 +75,32 @@ class PausingEngine(ResumingEngine):
         self.last = {"finish": finish, "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
 
 
+class StoppingEngine(ResumingEngine):
+    """maya-ds4: no PAUSE, but STOP; with MAYA_DS4_STOP_ROUND the tokens already on their way still come (its round
+    in hand), then its DONE says "cancel"."""
+    can_stop = True
+    LATE = 3
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.stopping, self.stops, self.last = False, 0, {}
+
+    def stop(self):
+        self.stopping = True
+        self.stops += 1
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.stopping, late, finish = False, None, "stop"
+        for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+            if self.stopping:
+                late = self.LATE if late is None else late - 1
+                if late == 0:
+                    finish = "cancel"
+                    break
+            yield t
+        self.last = {"finish": finish, "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
+
+
 def collect(svc, user: str, max_new: int, out: dict, cancel=None, stop_after=None):
     ids, thinking, max_new = svc.prepare([{"role": "user", "content": user}], None,
                                          {"enable_thinking": False}, max_new)
@@ -193,6 +219,27 @@ class FairSlices(unittest.TestCase):
         self.assertEqual(out["long one"][0], self.LONG)
         self.assertLess(out["short one"][1], out["long one"][1])
         self.assertGreaterEqual(self.engine.pauses, 1)
+        self.assertFalse(self.svc.fifo.locked())
+
+    def test_drain_keeps_the_tokens_still_on_their_way(self):
+        os.environ["MAYA_FAIR_SLICE_S"] = "0.05"
+        os.environ["MAYA_FAIR_SLICE_DRAIN"] = "1"
+        try:
+            self.engine = StoppingEngine(self.tok, {"long": self.LONG, "short": self.SHORT})
+            self.svc.engine = self.engine
+            out = self.race()
+        finally:
+            os.environ.pop("MAYA_FAIR_SLICE_DRAIN", None)
+        self.assertEqual(out["short one"][0], self.SHORT)
+        self.assertEqual(out["long one"][0], self.LONG)          # nothing lost or repeated at the seam
+        self.assertLess(out["short one"][1], out["long one"][1])
+        self.assertGreaterEqual(self.engine.stops, 1)
+        long_calls = [c for c in self.engine.calls if c[0][:len(self.engine.bases[0])] == self.engine.bases[0]]
+        self.assertGreaterEqual(len(long_calls), 2)
+        first, again = long_calls[0], long_calls[1]
+        # the next prompt holds the 3 tokens written after the STOP too (the engine's state holds them)
+        script = self.tok.encode(self.LONG)
+        self.assertEqual(again[0][len(first[0]):], script[:len(again[0]) - len(first[0])])
         self.assertFalse(self.svc.fifo.locked())
 
     def test_alone_it_is_never_cut(self):

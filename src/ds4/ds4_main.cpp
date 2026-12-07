@@ -1123,6 +1123,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return stage_slot(path, *s.data) && publish_slot(s, path);
     };
     const bool async_spill = env_num("MAYA_DS4_SLOT_ASYNC_SPILL", 0) != 0;
+    // MAYA_DS4_STOP_ROUND: a STOP lets the round in hand go out first - its accepted drafts (already in the state)
+    // and the token after them - and starts no new one.  The state then ends one token before the answer's end, so
+    // the server's next prompt (this prompt + every token written, a fair slice's) takes the conversation back whole
+    // and reads one token.  Unset, a STOP ends at once and the drafts stay in the state unwritten: the next prompt
+    // shares less with it and goes back to the checkpoint at this prompt's end (the slice reads its answer again).
+    const bool stop_round = env_num("MAYA_DS4_STOP_ROUND", 0) != 0;
     std::shared_ptr<std::vector<uint8_t>> spilling;
     std::string spill_path;
     std::future<bool> spill_job;
@@ -2055,7 +2061,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         //  past the budget, and the round at it is a plain step whose next token, not fed yet, becomes think_end)
         bool in_think = r.think_budget > 0 && r.think_end >= 0;
         for (;;) {
-            if (in.stop.load()) {
+            const bool stop_now = in.stop.load();
+            if (stop_now && !stop_round) {
                 finish = "cancel";
                 break;
             }
@@ -2083,6 +2090,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 break;
             }
             if (produced >= limit || m.pos() >= m.max_context()) break;
+            if (got.empty() && stop_now) {   // (MAYA_DS4_STOP_ROUND: the round in hand went out; no new one)
+                finish = "cancel";
+                break;
+            }
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
                 int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
                 const bool close_think = in_think && (produced >= r.think_budget || r.soft_hit);
