@@ -20554,6 +20554,7 @@ struct Model::Impl {
         situ_mul(c.sg, c.su, (size_t) T * FF, g.situ_b, g.situ_l, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.e_sh, D, 0.0f, err)) return false;
+        tl_mark(c, s, wp.k, L0.il, -1, 'S');   // (DS4_STREAM_TL)
         gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);
         if ((size_t) T * 1024 > ernie_gate_rows((size_t) c.A)) {
             err = "ERNIE-5.5: the second router's logits do not fit the slab's gate rows";
@@ -20572,6 +20573,7 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));
         moe_sort(c.ridx, T2, KK, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
+        tl_mark(c, s, wp.k, L0.il, -1, 'R');
         static const bool pump_wait = std::getenv("DS4_FLOW_PUMP_WAIT") == nullptr ||
                                       std::atoi(std::getenv("DS4_FLOW_PUMP_WAIT")) != 0;
         if (c.flow && pump_wait)
@@ -20580,6 +20582,7 @@ struct Model::Impl {
                 std::this_thread::yield();
             }
         CK(cudaStreamSynchronize(s));
+        tl_mark(c, nullptr, wp.k, L0.il, -1, 'H');
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
         if (S.collect_prefill && !S.prefill.add_bounds(b.data(), (size_t) n_vs, (size_t) L0.pv_n)) {
             err = "invalid prefill routing bounds for statistics";
@@ -20616,11 +20619,13 @@ struct Model::Impl {
             } tpc_join{c};
             const bool tpc = !b2.empty();
             const std::vector<int>& bb = tpc ? b2 : b;
+            const int rstep = S.skips(wp.k) ? ring_step() : 0;   // (DS4_RING_STEP: copy_ahead)
+            tl_mark(c, nullptr, wp.k, L0.il, -1, 'P');
             if (S.skips(wp.k)) {
                 S.routed_layer = L0.il;
                 S.routed_chunk = wp.k;
                 S.routed_bounds = bb;
-                if (!copy_ahead(d, c, S, di, err)) return false;
+                if (!copy_ahead(d, c, S, di, err, rstep > 0 ? rstep : INT_MAX)) return false;
             }
             int nb = 0;
             for (size_t q = S.kp; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == wp.k; ++q) ++nb;
@@ -20630,19 +20635,25 @@ struct Model::Impl {
                 const int half = (int) (S.kp % P);
                 CK(cudaStreamWaitEvent(s, c.filled[half], 0));
                 const int v0 = L0.pv_n + bt.j0;
+                tl_mark(c, s, wp.k, L0.il, (int) S.kp, 'b');
                 if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
                              bb.data(), v0, v0 + bt.n, T2, err))
                     return false;
                 CK(cudaEventRecord(c.freed[half], s));
                 ++S.kp;
-                if (!copy_ahead(d, c, S, di, err)) return false;
+                tl_mark(c, s, wp.k, L0.il, (int) S.kp - 1, 'B');
+                if (rstep == 0 && !copy_ahead(d, c, S, di, err)) return false;
                 const int v_to = (int) ((int64_t) L0.pv_n * (bi + 1) / nb);
                 if (!run_vram(d, c, L0, l, l, bb.data(), v_done, v_to, T2, err)) return false;
                 v_done = v_to;
+                tl_mark(c, s, wp.k, L0.il, (int) S.kp - 1, 'V');
+                if (rstep > 0 && !copy_ahead(d, c, S, di, err, rstep)) return false;   // (after the VRAM share)
             }
             if (!run_vram(d, c, L0, l, l, bb.data(), v_done, L0.pv_n, T2, err)) return false;
+            tl_mark(c, s, wp.k, L0.il, -1, 'v');
             if (tpc) {
                 if (!pcpu_finish(d, c, l, T, err, T2, KK, E)) return false;   // (the lead's: once)
+                tl_mark(c, s, wp.k, L0.il, -1, 'F');
                 CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (as planned)
             }
         }
@@ -20672,6 +20683,7 @@ struct Model::Impl {
             return false;
         }
         prof_mark(d, 0);
+        tl_mark(c, s, wp.k, L0.il, -1, 'E');   // (DS4_STREAM_TL)
         if (!chunk_mixes(d, c, l.hca_fn, T, err)) return false;
         hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
         hc_pre_norm(c.h, c.a_pre, l.attn_norm, D, H, T, g.eps, c.x, s);
@@ -20681,6 +20693,7 @@ struct Model::Impl {
         if (L0.nm > 1) ernie_ar(d, c, mi, c.acc, T, D, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         prof_mark(d, 1);
+        tl_mark(c, s, wp.k, L0.il, -1, 'A');
         kick(s);
         if (!chunk_mixes(d, c, l.hcf_fn, T, err)) return false;
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
@@ -20689,6 +20702,7 @@ struct Model::Impl {
         if (!(l.n_exp == 0 ? chunk_dense(l, d, c, T, err) : chunk_moe(L0, mi, d, c, p0, T, wp, S, err))) return false;
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
         prof_mark(d, 3);
+        tl_mark(c, s, wp.k, L0.il, -1, 'X');
         kick(s);
         return true;
     }
