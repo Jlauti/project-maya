@@ -67,6 +67,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -1076,29 +1077,34 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             note(msg);
         }
     };
-    // a RAM slot into the folder (its bytes, then its .meta); false: not written (its bytes go, then)
-    const auto slot_write_file = [&](Slot& s) -> bool {
+    const auto new_slot_path = [&] {
+        const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::system_clock::now().time_since_epoch()).count();
+        return (slot_dir / ("slot-" + std::to_string(stamp) + "-" + std::to_string(++slot_seq) + ".bin")).string();
+    };
+    // Only the payload goes to the worker. Metadata, publication and eviction belong to the serving thread.
+    const auto stage_slot = [&](const std::string& path, const std::vector<uint8_t>& data) {
         std::error_code ec;
-        const auto space = std::filesystem::space(slot_dir, ec);
-        if (!ec && space.available < ((uint64_t) 8 << 30)) {   // (8 GB free, the GLM engine's guard)
+        const auto space = fs::space(slot_dir, ec);
+        if (!ec && space.available < ((uint64_t) 8 << 30)) {
             std::fprintf(stderr, "ds4 slots: under 8 GB free in %s - the conversation is not written\n",
                          slot_dir.string().c_str());
             return false;
         }
-        const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::system_clock::now().time_since_epoch()).count();
-        const std::string path =
-            (slot_dir / ("slot-" + std::to_string(stamp) + "-" + std::to_string(++slot_seq) + ".bin")).string();
         {
             std::ofstream f(path + ".tmp", std::ios::binary | std::ios::trunc);
-            f.write((const char*) s.data->data(), (std::streamsize) s.data->size());
-            f.flush();
+            f.write((const char*) data.data(), (std::streamsize) data.size());
+            f.close();
             if (!f) {
                 std::filesystem::remove(path + ".tmp", ec);
                 std::fprintf(stderr, "ds4 slots: writing %s.tmp failed (disk full?)\n", path.c_str());
                 return false;
             }
         }
+        return true;
+    };
+    const auto publish_slot = [&](Slot& s, const std::string& path) {
+        std::error_code ec;
         fs::rename(path + ".tmp", path, ec);
         if (ec || !meta_write(meta_of(path), s.tokens, s.data->size(), s.cks, s.pics)) {
             std::filesystem::remove(path + ".tmp", ec);
@@ -1111,6 +1117,29 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         s.data.reset();
         slot_trim(path);   // (the folder over its cap: the least recently used conversation goes, not this one)
         return true;
+    };
+    const auto slot_write_file = [&](Slot& s) {
+        const auto path = new_slot_path();
+        return stage_slot(path, *s.data) && publish_slot(s, path);
+    };
+    const bool async_spill = env_num("MAYA_DS4_SLOT_ASYNC_SPILL", 0) != 0;
+    std::shared_ptr<std::vector<uint8_t>> spilling;
+    std::string spill_path;
+    std::future<bool> spill_job;
+    const auto finish_spill = [&](bool wait) {
+        if (!spill_job.valid()) return;
+        if (!wait && spill_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        const bool staged = spill_job.get();
+        // A superseded or unreadable slot can already have been dropped.
+        const auto it = std::find_if(slots.begin(), slots.end(), [&](const Slot& s) { return s.data == spilling; });
+        if (it != slots.end()) {
+            const size_t index = (size_t) (it - slots.begin());
+            if (!staged || !publish_slot(*it, spill_path)) slot_drop(index);
+        } else if (staged) {
+            std::error_code ec;
+            fs::remove(spill_path + ".tmp", ec);
+        }
+        spilling.reset();
     };
     // the conversation in the model into a slot (the state is lost otherwise: another one takes the model)
     const auto slot_put = [&](const char* why) {
@@ -1141,6 +1170,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         for (const auto& k : marks)
             slots.back().pics.push_back({k.start, 0, 0, k.hash, (size_t) k.len, {}});   // (start, hash, span: the
                                                                                        //  .meta keeps start and hash)
+        finish_spill(false);
         while (true) {   // past either cap: the least recently used conversation in RAM to the folder, or gone
             int ram = 0, disk = 0;
             slot_count(ram, disk);
@@ -1150,6 +1180,23 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             for (size_t i = 0; i < slots.size(); ++i)
                 if (slots[i].data && (lru == SIZE_MAX || slots[i].used < slots[lru].used)) lru = i;
             if (lru == SIZE_MAX) break;
+            if (spill_job.valid()) {
+                finish_spill(true);   // one payload in flight; publication can change the LRU
+                continue;
+            }
+            if (async_spill && ram - 1 <= slot_max &&
+                (ram <= 2 || !slot_ram_budget || slot_ram_bytes() - slots[lru].data->size() <= slot_ram_budget)) {
+                spilling = slots[lru].data;
+                spill_path = new_slot_path();
+                try {
+                    spill_job = std::async(std::launch::async, [&stage_slot, path = spill_path, buf = spilling] {
+                        return stage_slot(path, *buf);
+                    });
+                    break;   // the pending slot remains available for an immediate RAM restore
+                } catch (const std::system_error&) {
+                    spilling.reset();   // could not start a worker; fall back to the synchronous spill
+                }
+            }
             if (!slot_write_file(slots[lru])) slot_drop(lru);
         }
         int ram = 0, disk = 0;
@@ -1177,6 +1224,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // loaded (prompt_begin asks it first where the state itself continues: #1272)
     const auto slot_best = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
                                size_t& len) -> size_t {
+        finish_spill(false);
         size_t best = SIZE_MAX;
         len = 0;
         if (slot_max <= 0 || prompt.size() < 2) return best;
@@ -2871,6 +2919,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // RAM is written to the folder, so the next run reads on from them
     if (slot_max > 0) {
         if (!multi) slot_put(" as the engine ended");
+        finish_spill(true);
         size_t written = 0;
         while (true) {   // (a write can take the folder's least recently used conversation away: the list is asked again)
             size_t i = SIZE_MAX;

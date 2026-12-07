@@ -6589,8 +6589,15 @@ struct Model::Impl {
         const bool collect_prefill = std::getenv("DS4_PREFILL_STATS") != nullptr &&
                                      std::atoi(std::getenv("DS4_PREFILL_STATS")) != 0;
         PrefillCounts prefill;
+        size_t ernie_stream_copies = 0, ernie_helper_copies = 0;
+        uint64_t ernie_stream_bytes = 0, ernie_helper_bytes = 0;
         void report_prefill(int gpu, int tokens, int chunk, double streamed_bytes) const {
             if (!collect_prefill) return;
+            if (ernie_stream_copies)
+                std::fprintf(stderr, "ERNIE_PREFILL_RX gpu=%d tokens=%d stream_copies=%zu helper_copies=%zu "
+                             "stream_bytes=%llu helper_bytes=%llu\n", gpu, tokens, ernie_stream_copies,
+                             ernie_helper_copies, (unsigned long long) ernie_stream_bytes,
+                             (unsigned long long) ernie_helper_bytes);
             std::fprintf(stderr, "DS4_PREFILL gpu=%d tokens=%d chunk=%d expert_row_picks=%llu vram_row_picks=%llu "
                          "unique_expert_uses=%llu vram_unique_expert_uses=%llu streamed_weight_bytes=%llu\n",
                          gpu, tokens, chunk, (unsigned long long) prefill.picks,
@@ -6944,6 +6951,15 @@ struct Model::Impl {
                                                                                              : nullptr,
                                    dst, c.cs, err, pool[(size_t) i] != nullptr))
                     return false;
+                if (S.collect_prefill && g.ernie) {
+                    const auto bytes = unit(member(l0, mi));
+                    ++S.ernie_stream_copies;
+                    S.ernie_stream_bytes += bytes;
+                    if (rx_has(l0, l0.host_list[(size_t) (bt.j0 + i)])) {
+                        ++S.ernie_helper_copies;
+                        S.ernie_helper_bytes += bytes;
+                    }
+                }
                 S.pooled += pool[(size_t) i] != nullptr;
                 c.stream_bytes += (double) unit(member(l0, mi));
             }
