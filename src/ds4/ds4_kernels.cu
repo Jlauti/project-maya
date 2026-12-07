@@ -6406,6 +6406,199 @@ void ernie_pair_sum(const float* x, int n, int T, float* out, cudaStream_t s) {
     if (T > 0) pdl_launch(ernie_pair_sum_kernel, ernie_blocks((size_t) T * n), 256, 0, s, x, n, T, out);
 }
 
+// (local, backlog B6 step 2) a decode window's (T <= kAttnScratchT) indexer scores, MLA value up-projection and query
+// absorption, each the engine kernel's arithmetic in its order (c/ixbench: byte-identical, 2.7-5x / 4-14x / 1.2-1.6x)
+static_assert(kAttnScratchT <= 7, "mla_absorb_dec: a window of 7 rows at most");
+// ix_score: a block KB keys of one row, a warp KW keys at a time (16 or 32 chains a lane where the engine kernel's runs 2);
+// the row's q as [head][dim] in LDS read 4 dims at once, the keys' halves 8 at once.  Each (head, key) dot the same serial
+// chain over the dims from 0, the same relu-weighted pair a lane and the same warp_sum
+template <int KW, int KB>
+__global__ void __launch_bounds__(256) ix_dec_score_kernel(const float* __restrict__ q, const float* __restrict__ w, int H,
+                                                           const __half* __restrict__ keys, const int* __restrict__ n,
+                                                           float* __restrict__ out, long long out_stride) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) float qH[64][132];
+    __shared__ __align__(16) __half ks[8][KW][128];
+    __shared__ float ws[64];
+    const int t = blockIdx.y, sb = blockIdx.x * KB, lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const int nt = n[t];
+    if (sb >= nt) return;
+    for (int i = threadIdx.x; i < H * 32; i += blockDim.x)
+        *(float4*) &qH[i >> 5][(i & 31) * 4] = ((const float4*) (q + (size_t) t * H * 128))[i];
+    for (int i = threadIdx.x; i < 64; i += blockDim.x) ws[i] = i < H ? w[(size_t) t * 64 + i] : 0.0f;
+    __syncthreads();
+    const int h0 = lane, h1 = lane + 32;
+    const int se = min(nt, sb + KB);
+    for (int s0 = sb + wp * KW; s0 < se; s0 += 8 * KW) {
+        // this warp's KW keys (past the row's end: its last key again, the score not written)
+#pragma unroll
+        for (int k = 0; k < KW; ++k) {
+            const int sk = min(s0 + k, nt - 1);
+            ((uint2*) ks[wp][k])[lane] = ((const uint2*) (keys + (size_t) sk * 128))[lane];
+        }
+        __syncwarp();
+        float a0[KW], a1[KW];
+#pragma unroll
+        for (int k = 0; k < KW; ++k) a0[k] = a1[k] = 0.0f;
+        for (int d = 0; d < 128; d += 8) {
+            float q0[8], q1[8];
+            *(float4*) &q0[0] = *(const float4*) &qH[h0][d];
+            *(float4*) &q0[4] = *(const float4*) &qH[h0][d + 4];
+            *(float4*) &q1[0] = *(const float4*) &qH[h1][d];
+            *(float4*) &q1[4] = *(const float4*) &qH[h1][d + 4];
+#pragma unroll
+            for (int k = 0; k < KW; ++k) {
+                const uint4 raw = *(const uint4*) &ks[wp][k][d];
+                const __half* hv = (const __half*) &raw;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const float kv = __half2float(hv[u]);
+                    a0[k] = fmaf(q0[u], kv, a0[k]);
+                    a1[k] = fmaf(q1[u], kv, a1[k]);
+                }
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < KW; ++k) {
+            float v = (h0 < H ? fmaxf(a0[k], 0.0f) * ws[h0] : 0.0f) + (h1 < H ? fmaxf(a1[k], 0.0f) * ws[h1] : 0.0f);
+            v = warp_sum(v);
+            if (lane == 0 && s0 + k < se) out[(size_t) t * out_stride + s0 + k] = v;
+        }
+        __syncwarp();
+    }
+}
+// mla_vup: a block (head, 8 EW outputs), a warp EW outputs whose weights a lane holds in registers (d = lane + 32 i, the
+// engine kernel's chain), every row of the window from one read of them - each output's chain and warp_sum as before
+template <int EW>
+__global__ void __launch_bounds__(256) mla_vup_dec_kernel(const float* __restrict__ o, const uint16_t* __restrict__ wuv, int T,
+                                                          int H, int v, float* __restrict__ y) {
+    constexpr int KVL = 512, NI = KVL / 32;
+    pdl_wait();
+    pdl_trigger();
+    const int h = blockIdx.x, e0 = blockIdx.y * 8 * EW, lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    __shared__ float os[kAttnScratchT][KVL];
+    for (int i = threadIdx.x; i < T * KVL; i += blockDim.x) os[i / KVL][i % KVL] = o[((size_t) (i / KVL) * H + h) * KVL + i % KVL];
+    __syncthreads();
+    const uint16_t* wh = wuv + (size_t) h * v * KVL;
+    float wr[EW][NI];
+#pragma unroll
+    for (int j = 0; j < EW; ++j)
+#pragma unroll
+        for (int i = 0; i < NI; ++i) wr[j][i] = bf16f(wh[(size_t) (e0 + wp * EW + j) * KVL + lane + 32 * i]);
+    for (int t = 0; t < T; ++t) {
+        float a[EW];
+#pragma unroll
+        for (int j = 0; j < EW; ++j) a[j] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const float x = os[t][lane + 32 * i];
+#pragma unroll
+            for (int j = 0; j < EW; ++j) a[j] = fmaf(wr[j][i], x, a[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < EW; ++j) {
+            const float r = warp_sum(a[j]);
+            if (lane == 0) y[((size_t) t * H + h) * v + e0 + wp * EW + j] = r;
+        }
+    }
+}
+// mla_absorb: a block (head, NB latent dims) loads its [nope][NB] bf16 weight tile into LDS with 16-byte loads, then each
+// thread runs its dim's chains over nope (from 0, in order) for the window's TT rows side by side; the rope part copied
+constexpr int kAbsorbDecNope = 192;
+template <int NB, int TT>
+__global__ void __launch_bounds__(NB) mla_absorb_dec_kernel(const float* __restrict__ q, const uint16_t* __restrict__ wuk, int H,
+                                                            int nope, int rope, int kvl, float* __restrict__ qa) {
+    constexpr int NV = NB / 8;   // (a tile row's uint4s)
+    pdl_wait();
+    pdl_trigger();
+    const int h = blockIdx.x, d0 = blockIdx.y * NB, d = d0 + threadIdx.x;
+    __shared__ __align__(16) uint16_t wt[kAbsorbDecNope][NB];
+    __shared__ float qs[TT][kAbsorbDecNope];
+    const uint16_t* wh = wuk + (size_t) h * nope * kvl + d0;
+    for (int i = threadIdx.x; i < nope * NV; i += NB)
+        *(uint4*) &wt[i / NV][(i % NV) * 8] = *(const uint4*) (wh + (size_t) (i / NV) * kvl + (i % NV) * 8);
+    for (int i = threadIdx.x; i < TT * nope; i += NB)
+        qs[i / nope][i % nope] = q[((size_t) (i / nope) * H + h) * (nope + rope) + i % nope];
+    __syncthreads();
+    float a[TT];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) a[t] = 0.0f;
+#pragma unroll 4
+    for (int i = 0; i < nope; ++i) {
+        const float wv = bf16f(wt[i][threadIdx.x]);
+#pragma unroll
+        for (int t = 0; t < TT; ++t) a[t] = fmaf(qs[t][i], wv, a[t]);
+    }
+#pragma unroll
+    for (int t = 0; t < TT; ++t) qa[((size_t) t * H + h) * (kvl + rope) + d] = a[t];
+    if (blockIdx.y == 0)
+        for (int i = threadIdx.x; i < TT * rope; i += NB)
+            qa[((size_t) (i / rope) * H + h) * (kvl + rope) + kvl + i % rope] =
+                q[((size_t) (i / rope) * H + h) * (nope + rope) + nope + i % rope];
+}
+// (DS4_MLA_DEC2_CHECK=1) res |= whether a's row t and b's differ in their first n[t] scores
+__global__ void ix_dec_cmp_kernel(const float* __restrict__ a, long long as, const float* __restrict__ b, int bs,
+                                  const int* __restrict__ n, int* __restrict__ res) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n[t] && __float_as_uint(a[(size_t) t * as + i]) != __float_as_uint(b[(size_t) t * bs + i])) atomicOr(res, 1);
+}
+// (DS4_MLA_DEC2_CHECK=1) this device's side buffer for an engine kernel's output (grown on demand; nullptr when the GPU
+// has no room - the check then skipped) and its flag
+static float* dec2_ref(size_t n, int** res) {
+    static float* buf[64] = {};
+    static size_t cap[64] = {};
+    static int* flag[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
+    if (cap[dev] < n) {
+        if (buf[dev] != nullptr) (void) cudaFree(buf[dev]);   // (the stream synchronized after each check)
+        buf[dev] = nullptr;
+        cap[dev] = 0;
+        if (cudaMalloc((void**) &buf[dev], n * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            buf[dev] = nullptr;
+            return nullptr;
+        }
+        cap[dev] = n;
+    }
+    if (flag[dev] == nullptr && cudaMalloc((void**) &flag[dev], sizeof(int)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        flag[dev] = nullptr;
+        return nullptr;
+    }
+    *res = flag[dev];
+    return buf[dev];
+}
+static bool dec2_check() {
+    static const bool on = std::getenv("DS4_MLA_DEC2_CHECK") != nullptr && std::atoi(std::getenv("DS4_MLA_DEC2_CHECK")) != 0;
+    return on;
+}
+// (DS4_MLA_DEC2_CHECK=1) the flag read back (the stream synchronized), counted; a line every 256 calls of a kind and at
+// each difference
+static void dec2_tally(int kind, const int* res, int T, cudaStream_t s) {
+    static const char* const names[3] = {"ix_score", "mla_vup", "mla_absorb"};
+    static std::atomic<long long> calls[3], nbad[3];
+    int bad = 0;
+    if (cudaMemcpyAsync(&bad, res, sizeof bad, cudaMemcpyDeviceToHost, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess)
+        return;
+    const long long c = ++calls[kind], b = bad != 0 ? ++nbad[kind] : nbad[kind].load();
+    if (bad != 0 || (c & 255) == 0)
+        std::fprintf(stderr, "ds4: MLA decode check (%s): %lld calls, %lld differed%s (this one T %d)\n", names[kind], c, b,
+                     bad != 0 ? " - this one" : "", T);
+}
+static bool dec2_env_off(const char* name) { return std::getenv(name) != nullptr && std::atoi(std::getenv(name)) == 0; }
+static void dec2_said(int kind) {
+    static std::atomic<bool> said[3];
+    static const char* const lines[3] = {
+        "ds4: ERNIE-5.5's indexer scores for a decode window rewritten, the same bits (DS4_IX_DEC=0: off)\n",
+        "ds4: ERNIE-5.5's MLA value up-projection for a decode window rewritten, the same bits (DS4_MLA_VUP_DEC=0: off)\n",
+        "ds4: ERNIE-5.5's MLA query absorption for a decode window rewritten, the same bits (DS4_MLA_ABSORB_DEC=0: off)\n"};
+    if (!said[kind].exchange(true)) std::fputs(lines[kind], stderr);
+}
+
 void ix_key(const float* k, const float* w, const float* b, int T, int rope, int pos0, const float* freqs, uint16_t* keys,
             cudaStream_t s) {
     if (T > 0) pdl_launch(ix_key_kernel, T, 128, 0, s, k, w, b, rope, pos0, freqs, (__half*) keys);
@@ -6437,6 +6630,33 @@ void ix_score(const float* q, const float* w, int T, int H, const uint16_t* keys
     if (T > kAttnScratchT && nmax > 0 && H <= 64 && !ix_wmma_off && ix_wmma_now()) {   // (local: a prompt's rows)
         pdl_launch(ix_score_wmma_kernel, dim3((unsigned) cdiv(nmax, kIxWKeys), (unsigned) T), 256, 0, s, q, w, H,
                    (const __half*) keys, n, out, out_stride);
+        return;
+    }
+    // (local, backlog B6 step 2) a decode window's: c/ixbench's quickest shapes (one row: 64-key blocks to 16K keys, 128
+    // to 64K; else 256), the same bits
+    static const bool ix_dec_off = dec2_env_off("DS4_IX_DEC");
+    if (!ix_dec_off && T > 0 && T <= kAttnScratchT && nmax > 0 && H <= 64 && ((uintptr_t) q & 15) == 0 &&
+        ((uintptr_t) keys & 7) == 0) {
+        dec2_said(0);
+        const __half* kh = (const __half*) keys;
+        if (T == 1 && nmax <= 16384)
+            pdl_launch(ix_dec_score_kernel<4, 64>, dim3((unsigned) cdiv(nmax, 64), 1u), 256, 0, s, q, w, H, kh, n, out, out_stride);
+        else if (T == 1 && nmax <= 65536)
+            pdl_launch(ix_dec_score_kernel<4, 128>, dim3((unsigned) cdiv(nmax, 128), 1u), 256, 0, s, q, w, H, kh, n, out, out_stride);
+        else
+            pdl_launch(ix_dec_score_kernel<8, 256>, dim3((unsigned) cdiv(nmax, 256), (unsigned) T), 256, 0, s, q, w, H, kh, n, out,
+                       out_stride);
+        int* res = nullptr;
+        float* ref = dec2_check() ? dec2_ref((size_t) T * nmax, &res) : nullptr;
+        if (ref != nullptr) {
+            pdl_launch(ix_score_kernel, dim3((unsigned) cdiv(nmax, kIxKeys), (unsigned) T), 256, 0, s, q, w, H, kh, n, ref,
+                       (long long) nmax);
+            if (cudaMemsetAsync(res, 0, sizeof(int), s) == cudaSuccess) {
+                pdl_launch(ix_dec_cmp_kernel, dim3((unsigned) cdiv(nmax, 256), (unsigned) T), 256, 0, s, (const float*) out,
+                           out_stride, (const float*) ref, nmax, n, res);
+                dec2_tally(0, res, T, s);
+            }
+        }
         return;
     }
     if (T > 0 && nmax > 0 && H <= 64)
@@ -6503,6 +6723,30 @@ void mla_kv_store(const float* kva, int T, int kvl, int rope, const float* w, fl
     if (T > 0) pdl_launch(mla_kv_store_kernel, T, 256, 0, s, kva, kvl, rope, w, eps, pos0, freqs, cache);
 }
 void mla_absorb(const float* q, const uint16_t* wuk, int T, int H, int nope, int rope, int kvl, float* qa, cudaStream_t s) {
+    // (local, backlog B6 step 2) a decode window's: 128-dim blocks from an LDS weight tile, the rows' chains side by side
+    static const bool abs_dec_off = dec2_env_off("DS4_MLA_ABSORB_DEC");
+    if (!abs_dec_off && T > 0 && T <= kAttnScratchT && nope <= kAbsorbDecNope && kvl % 128 == 0 && ((uintptr_t) wuk & 15) == 0) {
+        dec2_said(2);
+        const dim3 g((unsigned) H, (unsigned) (kvl / 128));
+        switch (T) {
+        case 1: pdl_launch(mla_absorb_dec_kernel<128, 1>, g, 128, 0, s, q, wuk, H, nope, rope, kvl, qa); break;
+        case 2: pdl_launch(mla_absorb_dec_kernel<128, 2>, g, 128, 0, s, q, wuk, H, nope, rope, kvl, qa); break;
+        case 3: pdl_launch(mla_absorb_dec_kernel<128, 3>, g, 128, 0, s, q, wuk, H, nope, rope, kvl, qa); break;
+        case 4: pdl_launch(mla_absorb_dec_kernel<128, 4>, g, 128, 0, s, q, wuk, H, nope, rope, kvl, qa); break;
+        case 5: pdl_launch(mla_absorb_dec_kernel<128, 5>, g, 128, 0, s, q, wuk, H, nope, rope, kvl, qa); break;
+        case 6: pdl_launch(mla_absorb_dec_kernel<128, 6>, g, 128, 0, s, q, wuk, H, nope, rope, kvl, qa); break;
+        default: pdl_launch(mla_absorb_dec_kernel<128, 7>, g, 128, 0, s, q, wuk, H, nope, rope, kvl, qa); break;
+        }
+        const int no = T * H * (kvl + rope);
+        int* res = nullptr;
+        float* ref = dec2_check() ? dec2_ref((size_t) no, &res) : nullptr;
+        if (ref != nullptr) {
+            pdl_launch(mla_absorb_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, q, wuk, H, nope, rope, kvl, ref);
+            pdl_launch(mla_dec_cmp_kernel, dim3(1u), dim3(1024u), 0, s, (const float*) qa, (const float*) ref, no, res);
+            dec2_tally(2, res, T, s);
+        }
+        return;
+    }
     if (T > 0 && nope <= 512) pdl_launch(mla_absorb_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, q, wuk, H, nope, rope, kvl, qa);
 }
 bool mla_attn(const float* qa, const uint16_t* cache, int T, int H, int kvl, int rope, int pos0, const int* sel,
@@ -6579,6 +6823,21 @@ void mla_vup(const float* o, const uint16_t* wuv, int T, int H, int kvl, int v, 
     static const bool vup_off = std::getenv("DS4_MLA_VUP_WMMA") != nullptr && std::atoi(std::getenv("DS4_MLA_VUP_WMMA")) == 0;
     if (!vup_off && T > kAttnScratchT && kvl % 16 == 0 && v % 32 == 0 && v <= 256 && attn_wmma_now()) {   // (local)
         pdl_launch(mla_vup_wmma_kernel, dim3((unsigned) H, (unsigned) cdiv(T, kVupT)), kThreads, 0, s, o, wuv, T, H, kvl, v, y);
+        return;
+    }
+    // (local, backlog B6 step 2) a decode window's: 16 outputs a block from register-held weights, every row
+    static const bool vup_dec_off = dec2_env_off("DS4_MLA_VUP_DEC");
+    if (!vup_dec_off && T > 0 && T <= kAttnScratchT && kvl == 512 && v % 16 == 0) {
+        dec2_said(1);
+        pdl_launch(mla_vup_dec_kernel<2>, dim3((unsigned) H, (unsigned) (v / 16)), 256, 0, s, o, wuv, T, H, v, y);
+        const int no = T * H * v;
+        int* res = nullptr;
+        float* ref = dec2_check() ? dec2_ref((size_t) no, &res) : nullptr;
+        if (ref != nullptr) {
+            pdl_launch(mla_vup_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, o, wuv, H, kvl, v, ref);
+            pdl_launch(mla_dec_cmp_kernel, dim3(1u), dim3(1024u), 0, s, (const float*) y, (const float*) ref, no, res);
+            dec2_tally(1, res, T, s);
+        }
         return;
     }
     if (T > 0 && kvl <= 512) pdl_launch(mla_vup_kernel, dim3((unsigned) H, (unsigned) T), 256, 0, s, o, wuv, H, kvl, v, y);
