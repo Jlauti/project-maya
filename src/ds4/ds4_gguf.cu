@@ -416,6 +416,112 @@ __global__ void __launch_bounds__(kThreads) f8_split_kernel(const BfJobs J, int 
         for (int r = 0; r < RB; ++r) qc[r] = qn[r];
     }
 }
+// (local, HCA FP8 step) a launch's job-flattened grid: job j's blocks are [boff[j], boff[j + 1]), each nbat batches
+struct F8Grid {
+    int nbat, nj;
+    int boff[x3::kMaxMvJobs + 1];
+};
+// (local, HCA FP8 step) f8_split_kernel with k / 512 a template, the jobs' blocks in proportion to their rows (so a
+// launch's smaller jobs don't leave its blocks idle), and a batch's scales loaded at the batch's start for the warp's
+// (row, column) pairs - waiting in registers through the chains and the barrier, where f8_split_kernel loaded each in
+// its reduction chain.  Each output's arithmetic is f8_split_kernel's: lane l's 16 bytes of each 512-byte step, the
+// same 16-fmaf chain, acc = fma(a, scale, acc) in step order, warp_sum, alpha * v + bias
+template <int NC, int RB, int S>
+__global__ void __launch_bounds__(kThreads) f8_split2_kernel(const BfJobs J, const F8Grid Gd) {
+    constexpr int G = kWarps / S, rows_b = G * RB, MAXP = (rows_b * NC + kWarps - 1) / kWarps;
+    __shared__ float abuf[2][RB * NC * kWarps * 32];
+    pdl_wait();
+    pdl_trigger();
+    int jb = 0;
+    while (jb + 1 < Gd.nj && (int) blockIdx.x >= Gd.boff[jb + 1]) ++jb;
+    const BfJob& b = J.j[jb];
+    const int nbat = Gd.nbat, ncol = b.ncol;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, s = warp % S, g = warp / S;
+    const int row_cta = ((int) blockIdx.x - Gd.boff[jb]) * nbat * rows_b;
+    if (row_cta >= b.n) return;   // (the whole block: past its job's rows)
+    float xr[NC][16];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c < ncol) {
+            const float4* xp = (const float4*) (b.x + c * b.xcs + 512 * s + 16 * lane);
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const float4 t = __ldg(xp + v);
+                xr[c][4 * v] = t.x;
+                xr[c][4 * v + 1] = t.y;
+                xr[c][4 * v + 2] = t.z;
+                xr[c][4 * v + 3] = t.w;
+            }
+        }
+    const uint8_t* wb = (const uint8_t*) b.w + 512 * s + 16 * lane;
+    uint4 qc[RB], qn[RB];
+#pragma unroll
+    for (int r = 0; r < RB; ++r) qc[r] = *(const uint4*) (wb + (size_t) min(row_cta + g * RB + r, b.n - 1) * b.ld);
+    const int pairs = rows_b * ncol;
+    for (int bat = 0; bat < nbat; ++bat) {
+        const int base = row_cta + bat * rows_b;
+        if (base >= b.n) break;
+        if (bat + 1 < nbat)
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                qn[r] = *(const uint4*) (wb + (size_t) min(base + rows_b + g * RB + r, b.n - 1) * b.ld);
+        float scr[MAXP][S];
+#pragma unroll
+        for (int i = 0; i < MAXP; ++i) {
+            const int p = min(warp + i * kWarps, pairs - 1);
+            const int row = min(base + p / ncol, b.n - 1);
+            const float* sr = b.sc + (size_t) (row >> 7) * b.sk + (lane >> 3);
+#pragma unroll
+            for (int t = 0; t < S; ++t) scr[i][t] = __ldg(sr + 4 * t);
+        }
+        float* ab = abuf[bat & 1];
+#pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            float wf[16];
+            e4m3x16(qc[r], wf);
+            const int rl = g * RB + r;
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < ncol) {
+                    float a = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) a = fmaf(wf[j], xr[c][j], a);
+                    ab[((rl * NC + c) * S + s) * 32 + lane] = a;
+                }
+        }
+        __syncthreads();   // (abuf[bat & 1] was last read by batch bat - 2's chains, done before batch bat - 1's barrier)
+#pragma unroll
+        for (int i = 0; i < MAXP; ++i) {
+            const int p = warp + i * kWarps;
+            if (p < pairs) {
+                const int rl = p / ncol, c = p - rl * ncol, row = base + rl;
+                if (row < b.n) {
+                    float av[S];
+#pragma unroll
+                    for (int t = 0; t < S; ++t) av[t] = ab[((rl * NC + c) * S + t) * 32 + lane];
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int t = 0; t < S; ++t) acc = fmaf(av[t], scr[i][t], acc);
+                    const float v = warp_sum(acc);
+                    if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RB; ++r) qc[r] = qn[r];
+    }
+}
+// (DS4_F8_SPLIT2_CHECK=1) res |= whether job z's outputs in J and in R differ (column y, rows from 256 x)
+__global__ void f8s2_cmp_kernel(const BfJobs J, const BfJobs R, int* __restrict__ res) {
+    pdl_wait();
+    pdl_trigger();
+    const BfJob& a = J.j[blockIdx.z];
+    const BfJob& r = R.j[blockIdx.z];
+    const int c = blockIdx.y, row = blockIdx.x * 256 + threadIdx.x;
+    if (c < a.ncol && row < a.n &&
+        __float_as_uint(a.y[(size_t) c * a.ycs + row]) != __float_as_uint(r.y[(size_t) c * r.ycs + row]))
+        atomicOr(res, 1);
+}
 // DS4_F8_ROWS (local, window campaign): a warp's rows for 2+ columns - 0 or 1 the one-row kernel; unset 4 (5..8
 // columns: 4 rows, 2 steps ahead; 2..4 and 9..16 columns: 2 rows, 4 ahead), unless the job's rows would fill fewer than
 // kF8RowsMinCtas blocks
@@ -2101,7 +2207,7 @@ constexpr int kF8SplitBlocks = 192;   // (f8_split_kernel: batches a block so a 
 // k 2048 or 4096 in every job the split kernel (2 rows a group, 1 from 7 columns), else the LDS kernel 2 rows a warp (4
 // from 5 columns), 2 steps a stage
 template <int NC>
-void f8_new_launch(const BfJobs& J, int nj, int max_n, cudaStream_t s) {
+void f8_old_launch(const BfJobs& J, int nj, int max_n, cudaStream_t s) {
     static_assert(NC <= 8, "f8_new_launch: up to 8 columns");
     if constexpr (NC >= 4) {
         bool split = true;
@@ -2124,6 +2230,114 @@ void f8_new_launch(const BfJobs& J, int nj, int max_n, cudaStream_t s) {
     constexpr int R = NC <= 2 ? 1 : NC == 4 ? 2 : 4, U = NC <= 2 ? 4 : 2;
     pdl_launch(f8_lds_kernel<NC, R, U>, dim3((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj), kThreads,
                0, s, J);
+}
+// DS4_F8_SPLIT2 (local, HCA FP8 step): FP8 matvecs whose jobs all have k 2048 or 4096, 1, 2, 4 or 5 columns, in
+// f8_split2_kernel (192 blocks a launch, as kF8SplitBlocks) - except a 1-column launch of one job under 4096 rows or at
+// k 2048 (the LDS kernel stays: the microbench's fc1 / fc2 at 1 column).  The same bits (c/f8bench2-5: 1.03-1.06x a
+// layer's FP8 at 1 column, 1.09x at 2, 1.13-1.14x at 3-4, 1.19x at 5).  =0: off.  DS4_F8_SPLIT2_CHECK=1: each such call
+// also runs the old path into a side buffer and compares on the GPU (syncs the stream; a line every 4096 calls and at
+// each difference)
+bool f8_split2_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_F8_SPLIT2");
+        const bool v = e == nullptr || std::atoi(e) != 0;
+        if (v) std::fputs("ds4: FP8 matvecs at k 2048 / 4096 (1-5 columns) in the split kernel with the scales fetched "
+                          "ahead and the jobs' blocks by their rows, the same bits (DS4_F8_SPLIT2=0: off)\n", stderr);
+        return v;
+    }();
+    return on;
+}
+bool f8s2_check() {
+    static const bool on = std::getenv("DS4_F8_SPLIT2_CHECK") != nullptr && std::atoi(std::getenv("DS4_F8_SPLIT2_CHECK")) != 0;
+    return on;
+}
+// (DS4_F8_SPLIT2_CHECK=1) this device's side buffer and flag (grown on demand; nullptr when the GPU has no room - the
+// check then skipped)
+float* f8s2_ref(size_t n, int** res) {
+    static float* buf[64] = {};
+    static size_t cap[64] = {};
+    static int* flag[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
+    if (cap[dev] < n) {
+        if (buf[dev] != nullptr) (void) cudaFree(buf[dev]);   // (the stream synchronized after each check)
+        buf[dev] = nullptr;
+        cap[dev] = 0;
+        if (cudaMalloc((void**) &buf[dev], n * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        cap[dev] = n;
+    }
+    if (flag[dev] == nullptr && cudaMalloc((void**) &flag[dev], sizeof(int)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        flag[dev] = nullptr;
+        return nullptr;
+    }
+    *res = flag[dev];
+    return buf[dev];
+}
+void f8s2_tally(const int* res, int nc, int nj, cudaStream_t s) {
+    static std::atomic<long long> calls, nbad;
+    int bad = 0;
+    if (cudaMemcpyAsync(&bad, res, sizeof bad, cudaMemcpyDeviceToHost, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess)
+        return;
+    const long long c = ++calls, b = bad != 0 ? ++nbad : nbad.load();
+    if (bad != 0 || (c & 4095) == 0)
+        std::fprintf(stderr, "ds4: FP8 split2 check: %lld calls, %lld differed%s (this one %d columns, %d jobs)\n", c, b,
+                     bad != 0 ? " - this one" : "", nc, nj);
+}
+template <int NC, int S>
+void f8_split2_launch(const BfJobs& J, int nj, cudaStream_t s) {
+    constexpr int RB = 2, rows_b = (kWarps / S) * RB;
+    F8Grid Gd;
+    std::memset(&Gd, 0, sizeof Gd);
+    int tot = 0;
+    for (int i = 0; i < nj; ++i) tot += (J.j[i].n + rows_b - 1) / rows_b;
+    Gd.nbat = std::max(1, (tot + kF8SplitBlocks - 1) / kF8SplitBlocks);
+    Gd.nj = nj;
+    for (int i = 0; i < nj; ++i) Gd.boff[i + 1] = Gd.boff[i] + ((J.j[i].n + rows_b - 1) / rows_b + Gd.nbat - 1) / Gd.nbat;
+    if (Gd.boff[nj] > 0) pdl_launch(f8_split2_kernel<NC, RB, S>, dim3((unsigned) Gd.boff[nj]), kThreads, 0, s, J, Gd);
+}
+template <int NC>
+void f8_new_launch(const BfJobs& J, int nj, int max_n, cudaStream_t s) {
+    if constexpr (NC == 1 || NC == 2 || NC == 4 || NC == 5) {
+        const int k = J.j[0].k;
+        bool same = k == 2048 || k == 4096;
+        int maxc = 1;
+        for (int i = 0; i < nj; ++i) {
+            same = same && J.j[i].k == k;
+            maxc = std::max(maxc, J.j[i].ncol);
+        }
+        if (same && max_n > 0 && !(NC == 1 && nj == 1 && (k != 4096 || max_n < 4096)) && f8_split2_on()) {
+            if (f8s2_check()) {
+                size_t need = 0;
+                for (int i = 0; i < nj; ++i) need += (size_t) (J.j[i].ncol - 1) * J.j[i].ycs + (size_t) J.j[i].n;
+                int* res = nullptr;
+                float* ref = f8s2_ref(need, &res);
+                if (ref != nullptr) {
+                    BfJobs R = J;
+                    size_t off = 0;
+                    for (int i = 0; i < nj; ++i) {
+                        R.j[i].y = ref + off;
+                        off += (size_t) (J.j[i].ncol - 1) * J.j[i].ycs + (size_t) J.j[i].n;
+                    }
+                    f8_old_launch<NC>(R, nj, max_n, s);
+                    if (k == 4096) f8_split2_launch<NC, 8>(J, nj, s);
+                    else f8_split2_launch<NC, 4>(J, nj, s);
+                    (void) cudaMemsetAsync(res, 0, sizeof(int), s);
+                    pdl_launch(f8s2_cmp_kernel, dim3((unsigned) ((max_n + 255) / 256), (unsigned) maxc, (unsigned) nj), 256, 0,
+                               s, J, R, res);
+                    f8s2_tally(res, maxc, nj, s);
+                    return;
+                }
+            }
+            if (k == 4096) f8_split2_launch<NC, 8>(J, nj, s);
+            else f8_split2_launch<NC, 4>(J, nj, s);
+            return;
+        }
+    }
+    f8_old_launch<NC>(J, nj, max_n, s);
 }
 template <int NC>
 void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
