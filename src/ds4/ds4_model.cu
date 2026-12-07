@@ -6592,6 +6592,7 @@ struct Model::Impl {
         size_t ernie_stream_copies = 0, ernie_helper_copies = 0;
         uint64_t ernie_stream_bytes = 0, ernie_helper_bytes = 0;
         void report_prefill(int gpu, int tokens, int chunk, double streamed_bytes) const {
+            report_pregate(gpu, tokens);   // (DS4_PREGATE_STATS)
             if (!collect_prefill) return;
             if (ernie_stream_copies)
                 std::fprintf(stderr, "ERNIE_PREFILL_RX gpu=%d tokens=%d stream_copies=%zu helper_copies=%zu "
@@ -6614,6 +6615,31 @@ struct Model::Impl {
         std::vector<int> routed_bounds;
         size_t skipped = 0, copied = 0;
         size_t pooled = 0;   // (DS4_FLOW_HELPER: EXL3 experts staged out of the helper's pool)
+        // (local, DS4_PREGATE_STATS, ERNIE D2: two guesses of a layer's routing known before it - A this layer's
+        //  routers on its input rows through its FFN's mix and norm, as if the attention added nothing; B the previous
+        //  layer's FFN input through this layer's routers - against the experts the chunk then streams; lead only)
+        struct PgCount {
+            uint64_t layers = 0, picked = 0, streamed = 0, cpu = 0, ring_s = 0, g = 0, g_s = 0, g_cpu = 0, g_none = 0,
+                     p = 0, p_s = 0, p_cpu = 0, p_none = 0, top_s = 0, r2 = 0, r2_s = 0, r4 = 0, r4_s = 0;
+        };
+        PgCount pg[2];
+        double pg_unit = 0;
+        std::vector<int> pg_pick[3];   // (A; B for this layer; B for the next, made before this layer's tally)
+        int pg_il[3] = {-1, -1, -1}, pg_k[3] = {-1, -1, -1}, pg_T[3] = {0, 0, 0};
+        void report_pregate(int gpu, int tokens) const {
+            for (int x = 0; x < 2; ++x) {
+                const PgCount& q = pg[x];
+                if (q.layers == 0) continue;
+                using u = unsigned long long;
+                std::fprintf(stderr, "DS4_PREGATE gpu=%d tokens=%d guess=%c layers=%llu picked=%llu streamed=%llu "
+                             "cpu=%llu ring_s=%llu g=%llu g_s=%llu g_cpu=%llu g_none=%llu p=%llu p_s=%llu p_cpu=%llu "
+                             "p_none=%llu top_s=%llu r2=%llu r2_s=%llu r4=%llu r4_s=%llu unit_mb=%.3f\n",
+                             gpu, tokens, x ? 'B' : 'A', (u) q.layers, (u) q.picked, (u) q.streamed, (u) q.cpu,
+                             (u) q.ring_s, (u) q.g, (u) q.g_s, (u) q.g_cpu, (u) q.g_none, (u) q.p, (u) q.p_s,
+                             (u) q.p_cpu, (u) q.p_none, (u) q.top_s, (u) q.r2, (u) q.r2_s, (u) q.r4, (u) q.r4_s,
+                             pg_unit / 1048576.0);
+            }
+        }
     };
     // in place (file_experts): the batches' file regions read ahead of their copies - POSIX_FADV_WILLNEED, the kernel
     // reading them in the background in large requests, where the copies alone fault the pages in a few at a time -
@@ -6779,6 +6805,18 @@ struct Model::Impl {
             const char* r = std::getenv("DS4_SKIP_UNPICKED_ROWS");
             return r != nullptr ? std::max(0, std::atoi(r)) : 1536;
 #endif
+        }();
+        return n;
+    }
+    // DS4_PREGATE_STATS=1 (local, ERNIE D2; unset or 0: nothing computed, as before): on ERNIE's chunked passes the
+    // lead also routes two guesses of each layer's picks (Streamer::PgCount) and prints, a run, how many of the experts
+    // the stream then copied each guess named and how many it named that the stream did not copy (DS4_PREGATE); 2: a
+    // line a layer too (DS4_PREGATE_L).  Scratch only - the real path rewrites each buffer before it reads it - and a
+    // host wait a guess: the same bits, slower
+    static int pregate_stats() {
+        static const int n = [] {
+            const char* v = ds4_env("DS4_PREGATE_STATS");
+            return v != nullptr ? std::atoi(v) : 0;
         }();
         return n;
     }
@@ -20543,6 +20581,92 @@ struct Model::Impl {
         }
         return true;
     }
+    // (DS4_PREGATE_STATS) l's routers on c.x's T rows, their picks (T rows of kErniePicks, l.k_exp each) into out -
+    // through glog, e_gate, e_sel and e_qa, which the real path writes before it reads them
+    bool pregate_route(Dev& d, Chunk& c, Layer& l, int T, std::vector<int>& out, std::string& err) {
+        cudaStream_t s = d.st;
+        if ((size_t) T * 1024 > ernie_gate_rows((size_t) c.A)) {
+            err = "ERNIE-5.5: the second router's logits do not fit the slab's gate rows";
+            return false;
+        }
+        gemv_f32(l.gate_w, c.x, l.n_exp, g.dim, T, c.glog, 1024, s);
+        gemv_f32(l.gate_w1, c.x, l.n_exp, g.dim, T, c.e_gate, 1024, s);
+        ernie_route(c.glog, c.e_gate, 1024, l.gate_bias, l.e_scale, l.n_exp, l.k_exp, g.norm_topk, T, c.e_sel, c.e_qa,
+                    kErniePicks, s);
+        out.resize((size_t) T * kErniePicks);
+        CK(cudaMemcpyAsync(out.data(), c.e_sel, out.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        return true;
+    }
+    // (DS4_PREGATE_STATS) guess x's picks against L0's routing in chunk k: b its bounds by l.vs_pin's slots, bb the
+    // stream's (the CPU share's b2 when it took some, c.tpc_vs its slots).  p: the guess through the CPU share's own
+    // rule (tpc_plan's, on the guessed rows) - what copies started before the routing would have taken
+    void pregate_tally(Chunk& c, Layer& L0, Layer& l, int T, int k, Streamer& S, const std::vector<int>& b,
+                       const std::vector<int>& bb, bool tpc, int x) {
+        const int ne = L0.n_exp, nh = (int) L0.host_list.size(), n_vs = L0.pv_n + nh, K = l.k_exp;
+        const int* vs = l.vs_pin;
+        const std::vector<int>& pick = S.pg_pick[x];
+        std::vector<int> act((size_t) ne, 0), gr((size_t) ne, 0);
+        std::vector<char> str((size_t) ne, 0), cpu((size_t) ne, 0);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < K; ++i) {
+                const int e = pick[(size_t) t * kErniePicks + i];
+                if (e >= 0 && e < ne) ++gr[(size_t) e];
+            }
+        uint64_t nP = 0, nS = 0, nC = 0, ringS = 0;
+        for (int j = 0; j < nh; ++j) {
+            const int e = L0.host_list[(size_t) j], v = vs[e];
+            act[(size_t) e] = b[(size_t) v + 1] - b[(size_t) v];
+            const int v2 = tpc ? c.tpc_vs[e] : v;
+            if (v2 < n_vs) str[(size_t) e] = bb[(size_t) v2 + 1] > bb[(size_t) v2];
+            else cpu[(size_t) e] = act[(size_t) e] > 0;
+            nP += act[(size_t) e] > 0;
+            nS += str[(size_t) e];
+            nC += cpu[(size_t) e];
+            ringS += str[(size_t) e] && j < c.ring_n;
+        }
+        Streamer::PgCount& q = S.pg[x];
+        std::vector<std::pair<int, int>> cand;   // (guessed rows, expert): the lane's experts the guess picks
+        for (int e : L0.host_list) {
+            const int r = gr[(size_t) e];
+            if (r <= 0) continue;
+            cand.push_back({r, e});
+            ++q.g;
+            q.g_s += str[(size_t) e], q.g_cpu += cpu[(size_t) e], q.g_none += act[(size_t) e] == 0;
+            if (r >= 2) ++q.r2, q.r2_s += str[(size_t) e];
+            if (r >= 4) ++q.r4, q.r4_s += str[(size_t) e];
+        }
+        std::sort(cand.begin(), cand.end());
+        uint64_t top_s = 0;   // (the guess's nS most-rowed: what a ranking alone could name)
+        for (size_t i = 0; i < cand.size() && i < nS; ++i) top_s += str[(size_t) cand[cand.size() - 1 - i].second];
+        size_t j = 0;
+        if (tpc) {
+            const Layer& lead = member(L0, 0);
+            const double exp_ms = pcpu_exp_ms(*chunks[(size_t) lead.dev], lead);
+            const double row_ms = pc_row_ms > 0 ? pc_row_ms : pcpu_cfg().row_ms;
+            double rows = 0;
+            for (; j < cand.size(); ++j) {
+                const double cpu_t = (rows + cand[j].first) * row_ms;
+                const double pcie_t = (double) (cand.size() - (j + 1)) * exp_ms;
+                if (cpu_t > pcie_t) break;
+                rows += cand[j].first;
+            }
+        }
+        uint64_t pn = 0, p_s = 0, p_cpu = 0, p_none = 0;
+        for (size_t i = j; i < cand.size(); ++i) {
+            const int e = cand[i].second;
+            ++pn, p_s += str[(size_t) e], p_cpu += cpu[(size_t) e], p_none += act[(size_t) e] == 0;
+        }
+        ++q.layers, q.picked += nP, q.streamed += nS, q.cpu += nC, q.ring_s += ringS, q.top_s += top_s;
+        q.p += pn, q.p_s += p_s, q.p_cpu += p_cpu, q.p_none += p_none;
+        S.pg_unit = (double) unit(member(L0, 0));
+        if (pregate_stats() >= 2) {
+            using u = unsigned long long;
+            std::fprintf(stderr, "DS4_PREGATE_L il=%d k=%d T=%d guess=%c picked=%llu streamed=%llu cpu=%llu g=%zu "
+                         "p=%llu p_s=%llu p_cpu=%llu p_none=%llu top_s=%llu\n", L0.il, k, T, x ? 'B' : 'A', (u) nP,
+                         (u) nS, (u) nC, cand.size(), (u) pn, (u) p_s, (u) p_cpu, (u) p_none, (u) top_s);
+        }
+    }
     bool chunk_dense(Layer& l, Dev& d, Chunk& c, int T, std::string& err) {
         const int D = g.dim, FI = g.inter, FF = c.FF;
         const int R = std::max(1, (int) ((size_t) c.C * FF / (size_t) FI));   // (rows whose FI-wide sums fit sg / su)
@@ -20582,6 +20706,15 @@ struct Model::Impl {
         ernie_route(c.glog, c.e_gate, 1024, l.gate_bias, l.e_scale, l.n_exp, K, g.norm_topk, T, c.e_sel, c.e_qa,
                     kErniePicks, s);
         ernie_split_picks(c.e_sel, c.e_qa, kErniePicks, K, T, c.ridx, c.rw, kPicks, s);
+        if (pregate_stats() > 0 && mi == 0 && !c.flow && S.skips(wp.k) && (size_t) L0.il + 1 < L.size()) {
+            // (DS4_PREGATE_STATS, guess B: the next layer's routers on this FFN input - e_sel / e_qa read just now,
+            //  glog / e_gate free; c.x rewritten next)
+            Layer& N0 = L[(size_t) L0.il + 1];
+            if (!N0.mtp && N0.n_exp > 0 && N0.nm == L0.nm && member(N0, 0).dev == l.dev) {
+                if (!pregate_route(d, c, member(N0, 0), T, S.pg_pick[2], err)) return false;
+                S.pg_il[2] = N0.il, S.pg_k[2] = wp.k, S.pg_T[2] = T;
+            }
+        }
         ernie_dup_rows(c.sg, E, T, c.x, s);   // (the latent rows twice, F32 and FP16: the sets' inputs)
         x3::rows_f16(c.x, E, nullptr, T2, E, c.x16, s);
         CK(cudaMemsetAsync(c.acc, 0, (size_t) T2 * E * sizeof(float), s));
@@ -20635,6 +20768,17 @@ struct Model::Impl {
             } tpc_join{c};
             const bool tpc = !b2.empty();
             const std::vector<int>& bb = tpc ? b2 : b;
+            if (pregate_stats() > 0 && mi == 0) {   // (DS4_PREGATE_STATS: this layer's guesses; the next layer's B kept)
+                for (int x = 0; x < 2; ++x)
+                    if (S.skips(wp.k) && S.pg_il[x] == L0.il && S.pg_k[x] == wp.k && S.pg_T[x] == T)
+                        pregate_tally(c, L0, l, T, wp.k, S, b, bb, tpc, x);
+                S.pg_il[0] = S.pg_il[1] = -1;
+                if (S.pg_il[2] >= 0) {
+                    std::swap(S.pg_pick[1], S.pg_pick[2]);
+                    S.pg_il[1] = S.pg_il[2], S.pg_k[1] = S.pg_k[2], S.pg_T[1] = S.pg_T[2];
+                    S.pg_il[2] = -1;
+                }
+            }
             const int rstep = S.skips(wp.k) ? ring_step() : 0;   // (DS4_RING_STEP: copy_ahead)
             tl_mark(c, nullptr, wp.k, L0.il, -1, 'P');
             if (S.skips(wp.k)) {
@@ -20700,6 +20844,15 @@ struct Model::Impl {
         }
         prof_mark(d, 0);
         tl_mark(c, s, wp.k, L0.il, -1, 'E');   // (DS4_STREAM_TL)
+        if (pregate_stats() > 0 && mi == 0 && l.n_exp > 0 && !c.flow && S.skips(wp.k) && !L0.host_list.empty()) {
+            // (DS4_PREGATE_STATS, guess A: this layer's FFN mix, split and norm on its input rows, then its routers -
+            //  through the attention's own mix, split and input, which it rewrites next)
+            if (!chunk_mixes(d, c, l.hcf_fn, T, err)) return false;
+            hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
+            hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
+            if (!pregate_route(d, c, l, T, S.pg_pick[0], err)) return false;
+            S.pg_il[0] = L0.il, S.pg_k[0] = wp.k, S.pg_T[0] = T;
+        }
         if (!chunk_mixes(d, c, l.hca_fn, T, err)) return false;
         hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
         hc_pre_norm(c.h, c.a_pre, l.attn_norm, D, H, T, g.eps, c.x, s);
