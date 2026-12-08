@@ -28299,6 +28299,7 @@ bool Model::feed_plan(int n, int logits_rows, int slot, FeedPlan& plan) {
 bool Model::feed_release(std::string& err) {
     Impl& p = *p_;
     p.chunk_min_refresh();   // (DS4_CHUNK_MIN_FILE)
+    router_t_refresh();      // (DS4_ROUTER_T_FILE)
     p.eg_ahead_end();   // (a read in parts that ended: rows read ahead for a part that does not come - into the cache)
     if (!p.lend_held.load(std::memory_order_relaxed)) return true;
     if (p.borrow_end()) return true;
