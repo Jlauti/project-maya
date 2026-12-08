@@ -1114,8 +1114,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         s.path = path;
         s.bytes = s.data->size();
+        const auto pb0 = std::chrono::steady_clock::now();
         s.data.reset();
+        const auto pb1 = std::chrono::steady_clock::now();
         slot_trim(path);   // (the folder over its cap: the least recently used conversation goes, not this one)
+        if (std::getenv("DS4_SLOT_PROF") != nullptr) {
+            const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            std::fprintf(stderr, "ds4: DS4_SLOT_PROF publish: RAM copy freed in %.0f ms, folder trim %.0f ms\n",
+                         ms(pb0, pb1), ms(pb1, std::chrono::steady_clock::now()));
+        }
         return true;
     };
     const auto slot_write_file = [&](Slot& s) {
@@ -1187,7 +1194,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (slots[i].data && (lru == SIZE_MAX || slots[i].used < slots[lru].used)) lru = i;
             if (lru == SIZE_MAX) break;
             if (spill_job.valid()) {
+                const auto fw0 = std::chrono::steady_clock::now();
                 finish_spill(true);   // one payload in flight; publication can change the LRU
+                if (std::getenv("DS4_SLOT_PROF") != nullptr)
+                    std::fprintf(stderr, "ds4: DS4_SLOT_PROF save waited %.0f ms for the spill in flight\n",
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fw0).count());
                 continue;
             }
             if (async_spill && ram - 1 <= slot_max &&
@@ -1196,7 +1207,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 spill_path = new_slot_path();
                 try {
                     spill_job = std::async(std::launch::async, [&stage_slot, path = spill_path, buf = spilling] {
-                        return stage_slot(path, *buf);
+                        const auto s0 = std::chrono::steady_clock::now();
+                        const bool r = stage_slot(path, *buf);
+                        if (std::getenv("DS4_SLOT_PROF") != nullptr)
+                            std::fprintf(stderr, "ds4: DS4_SLOT_PROF spill: %.2f GB staged in %.0f ms\n",
+                                         (double) buf->size() / 1e9,
+                                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+                        return r;
                     });
                     break;   // the pending slot remains available for an immediate RAM restore
                 } catch (const std::system_error&) {
@@ -1278,6 +1295,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 } else e = slots[best].path + " is empty";
             } else e = "cannot read " + slots[best].path;
         }
+        const auto tl1 = std::chrono::steady_clock::now();
         if (!back) {
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
                  ") - reading its prompt again");
@@ -1289,6 +1307,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             m.reset();
             return 0;
         }
+        if (std::getenv("DS4_SLOT_PROF") != nullptr)
+            std::fprintf(stderr, "ds4: DS4_SLOT_PROF take: load %.0f ms, restore %.0f ms (%s; a spill %s)\n",
+                         std::chrono::duration<double, std::milli>(tl1 - t0).count(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl1).count(), ram ? "RAM" : "folder",
+                         spill_job.valid() ? "in flight" : "not in flight");
         {   // the pictures the state holds now (the ones past `len` went with the tokens the restore dropped)
             std::vector<Pic> hp;
             for (const maya::ds4::PicMark& k : marks)

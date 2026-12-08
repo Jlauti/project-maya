@@ -12006,8 +12006,10 @@ struct Model::Impl {
                 return 0;
             }
         }
+        const auto sp0 = std::chrono::steady_clock::now();
         const std::string id = slot_identity();
         out.assign(slot_bytes(pics.size()), 0);
+        const auto sp1 = std::chrono::steady_clock::now();
         uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {
@@ -12029,10 +12031,12 @@ struct Model::Impl {
                 put(&k.len, 8);
             }
         }
+        const auto sp1b = std::chrono::steady_clock::now();
         for (Dev& d : devs) {   // (the devices' work ends before their state is read)
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
+        const auto sp2 = std::chrono::steady_clock::now();
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
             const Dev& d = devs[(size_t) l.dev];
@@ -12056,6 +12060,7 @@ struct Model::Impl {
                 off += 2 * cb;
             }
         }
+        const auto sp3 = std::chrono::steady_clock::now();
         for (Layer& l : L) {   // (ERNIE-5.5's MLA layers: their caches up to the position)
             const uint64_t rows = l.mla ? (uint64_t) pos : 0;
             put(&rows, 8);
@@ -12063,6 +12068,7 @@ struct Model::Impl {
             if (!mla_slot(l, p + off, (size_t) rows, true, err)) return 0;
             off += (size_t) rows * mla_row_b();
         }
+        const auto sp4 = std::chrono::steady_clock::now();
         for (const Src& s : srcs) {
             const uint64_t rows = (uint64_t) src_rows(s);
             put(&rows, 8);
@@ -12107,12 +12113,20 @@ struct Model::Impl {
         }
         put(&kSlotMagic, 8);
         slot_held = true;
+        if (std::getenv("DS4_SLOT_PROF") != nullptr) {
+            const auto sp5 = std::chrono::steady_clock::now();
+            const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            std::fprintf(stderr, "ds4: DS4_SLOT_PROF save %lld tokens %.2f GB: buffer %.0f ms, header %.0f, device wait %.0f, "
+                         "rings %.0f, MLA %.0f, sources and checkpoints %.0f\n", (long long) pos, (double) out.size() / 1e9,
+                         ms(sp0, sp1), ms(sp1, sp1b), ms(sp1b, sp2), ms(sp2, sp3), ms(sp3, sp4), ms(sp4, sp5));
+        }
         return (uint64_t) off;
     }
 
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, std::vector<PicMark>* pics) {
         size_t off = 0;
         bool wrote = false, ok = false;
+        const auto lp0 = std::chrono::steady_clock::now();
         // a load that stops after some of another conversation's state went into the layers leaves a state no
         // checkpoint can repair: it is reset (the prompt is read from token 0), never served from the mix
         struct FailClosed {
@@ -12189,10 +12203,12 @@ struct Model::Impl {
                 }
             }
         }
+        const auto lp0b = std::chrono::steady_clock::now();
         for (Dev& d : devs) {   // (their work ends before the state is written over)
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
+        const auto lp1 = std::chrono::steady_clock::now();
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             const Dev& d = devs[(size_t) l.dev];
@@ -12242,6 +12258,7 @@ struct Model::Impl {
                 off += 2 * cb;
             }
         }
+        const auto lp2 = std::chrono::steady_clock::now();
         for (Layer& l : L) {   // (ERNIE-5.5's MLA layers: their caches up to the position)
             uint64_t rows = 0;
             if (!room(8)) {
@@ -12260,6 +12277,7 @@ struct Model::Impl {
                 if (!mla_slot(member(l, m), const_cast<uint8_t*>(data) + off, (size_t) rows, false, err)) return false;
             off += (size_t) rows * mla_row_b();
         }
+        const auto lp3 = std::chrono::steady_clock::now();
         for (const Src& s : srcs) {
             uint64_t rows = 0;
             if (!room(8)) {
@@ -12293,6 +12311,7 @@ struct Model::Impl {
             }
             off += cb + ib;
         }
+        const auto lp4 = std::chrono::steady_clock::now();
         Check got[3];   // the slot's checkpoints: the positions it can be taken back at
         std::vector<Check> got_mk;   // (and its marks)
         {
@@ -12378,6 +12397,13 @@ struct Model::Impl {
         }
         slot_held = false;
         ok = true;
+        if (std::getenv("DS4_SLOT_PROF") != nullptr) {
+            const auto lp5 = std::chrono::steady_clock::now();
+            const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            std::fprintf(stderr, "ds4: DS4_SLOT_PROF load %lld tokens %.2f GB: header %.0f ms, device wait %.0f, rings %.0f, "
+                         "MLA %.0f, sources %.0f, checkpoints %.0f\n", (long long) n_pos, (double) bytes / 1e9,
+                         ms(lp0, lp0b), ms(lp0b, lp1), ms(lp1, lp2), ms(lp2, lp3), ms(lp3, lp4), ms(lp4, lp5));
+        }
         return true;
     }
 
