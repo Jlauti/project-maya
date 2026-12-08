@@ -7904,8 +7904,8 @@ struct Model::Impl {
         c.pc_ms = c.pc_wait_ms = 0.0;
         if (c.rx_pf_layers > 0 || c.rx_pf_fails > 0) {   // (local, D1)
             std::fprintf(stderr, "DS4_RX_PF_RUN gpu=%d f=%.2f layers=%lld experts=%lld pairs=%lld rx_ms=%.1f wait_ms=%.1f "
-                                 "fails=%lld cpu_fb_ms=%.1f", gpu, rx_pf_pass, c.rx_pf_layers, c.rx_pf_experts,
-                         c.rx_pf_pairs, c.rx_pf_ms, c.rx_pf_wait_ms, c.rx_pf_fails, c.rx_pf_cpu_ms);
+                                 "fails=%lld cpu_fb_ms=%.1f order=%d", gpu, rx_pf_pass, c.rx_pf_layers, c.rx_pf_experts,
+                         c.rx_pf_pairs, c.rx_pf_ms, c.rx_pf_wait_ms, c.rx_pf_fails, c.rx_pf_cpu_ms, rx_pf_order_pass);
             if (c.rx_pf_chk_n > 0)
                 std::fprintf(stderr, " chk_rows=%lld chk_max=%.3g chk_mean=%.3g", c.rx_pf_chk_n, c.rx_pf_chk_max,
                              c.rx_pf_chk_sum / (double) c.rx_pf_chk_n);
@@ -8101,9 +8101,20 @@ struct Model::Impl {
         std::vector<char> rx_e;
         std::vector<int> hc;
         const double rxf = rx_pf_pass;
-        if (rxf > 0 && L0.rx_ctx >= 0 && !L0.rx_slot.empty())
-            for (int i = 0; i < n_items; ++i)
-                if (L0.rx_slot[(size_t) cand[(size_t) i].second] >= 0) hc.push_back(i);
+        if (rxf > 0 && L0.rx_ctx >= 0 && !L0.rx_slot.empty()) {
+            auto held = [&](int i) { return L0.rx_slot[(size_t) cand[(size_t) i].second] >= 0; };
+            if (rx_pf_order_pass == 1) {   // (round 2: past the lane's own cut first, then the lane's, busiest first)
+                double r0 = 0;
+                int ie0 = 0;
+                cpu_take(nullptr, n_items, r0, ie0);
+                for (int i = ie0; i < n_items; ++i)
+                    if (held(i)) hc.push_back(i);
+                for (int i = ie0 - 1; i >= 0; --i)
+                    if (held(i)) hc.push_back(i);
+            } else
+                for (int i = 0; i < n_items; ++i)
+                    if (held(i)) hc.push_back(i);
+        }
         int h = 0;
         double rx_est = 0;
         if (!hc.empty()) {
@@ -25488,6 +25499,7 @@ struct Model::Impl {
         double frac = 0.0;
         double fix_ms = 0.2, in_ms = 0.0014, exp_ms = 0.03, row_ms = 0.006;
         bool check = false, trace = false;
+        int order = 0;
         const char* file = nullptr;
     };
     static const RxPfCfg& rx_pf_cfg() {
@@ -25505,6 +25517,8 @@ struct Model::Impl {
             r.check = ch != nullptr && std::atoi(ch) != 0;
             const char* tr = ds4_env("DS4_RX_PF_TRACE");
             r.trace = tr != nullptr && std::atoi(tr) != 0;
+            const char* od = ds4_env("DS4_RX_PF_ORDER");
+            r.order = od != nullptr && std::atoi(od) != 0 ? 1 : 0;
             r.file = ds4_env("DS4_RX_PF_FILE");
             if (r.file != nullptr && !*r.file) r.file = nullptr;
             return r;
@@ -25514,21 +25528,27 @@ struct Model::Impl {
     bool rx_v4 = false;                    // (the library has run_set)
     std::atomic<bool> rx_pf_dead{false};   // (a run_set failed: off from the next run)
     double rx_pf_pass = 0.0;               // (the run's f: set before the devices start, read by every member)
+    int rx_pf_order_pass = 0;              // (round 2: the run's candidate order - DS4_RX_PF_ORDER / the file's 2nd number)
     void rx_pf_refresh() {
         const RxPfCfg& rc = rx_pf_cfg();
         double f = rc.frac;
+        int order = rc.order;
         if (rc.file != nullptr) {
             f = 0.0;
             if (FILE* fp = std::fopen(rc.file, "r")) {
                 if (std::fscanf(fp, "%lf", &f) != 1) f = 0.0;
+                int o = 0;
+                if (std::fscanf(fp, "%d", &o) == 1) order = o != 0 ? 1 : 0;
                 std::fclose(fp);
             }
             f = std::max(0.0, f);
         }
         if (!rx_v4 || rx_dead || rx_pf_dead.load() || rx_ctx.empty()) f = 0.0;
-        if (f != rx_pf_pass && (rc.file != nullptr || rx_pf_pass > 0))
-            std::fprintf(stderr, "ds4: DS4_RX_PREFILL %.2f%s\n", f, rc.file != nullptr ? " (DS4_RX_PF_FILE)" : "");
+        if ((f != rx_pf_pass || order != rx_pf_order_pass) && (rc.file != nullptr || rx_pf_pass > 0))
+            std::fprintf(stderr, "ds4: DS4_RX_PREFILL %.2f order %d%s\n", f, order,
+                         rc.file != nullptr ? " (DS4_RX_PF_FILE)" : "");
         rx_pf_pass = f;
+        rx_pf_order_pass = order;
     }
     // (DS4_RX_TIER) each pool's slots: (layer, expert); (-1, -1) free, (-3, -3) a refill queued, (-2, -2) lost.  An
     // expert queued for a refill has rx_slot kRxQueued until it lands
