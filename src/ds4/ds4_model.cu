@@ -1312,6 +1312,25 @@ struct Model::Impl {
     // the chunked prompt path (threads mode): chunk tokens a pass, runs shorter than chunk_min in windows
     int chunk = 0, chunk_min = 512;
     static constexpr int kFlowChunkMin = 2;   // chunk_min with every device's layers on the flow (see load)
+    // DS4_CHUNK_MIN_FILE=path (tests; unset: nothing read): the file's number, tokens, read at each prompt's start in
+    // place of chunk_min (<= 0 or unreadable: the start's value) - the A/B of the windows / chunked pass threshold inside
+    // one engine start.  The tests change the file only while the engine is idle.
+    int chunk_min0 = -1;
+    void chunk_min_refresh() {
+        static const char* f = ds4_env("DS4_CHUNK_MIN_FILE");
+        if (f == nullptr) return;
+        if (chunk_min0 < 0) chunk_min0 = chunk_min;
+        int v = -1;
+        if (FILE* fp = std::fopen(f, "r")) {
+            if (std::fscanf(fp, "%d", &v) != 1) v = -1;
+            std::fclose(fp);
+        }
+        const int nv = v > 0 ? v : chunk_min0;
+        static bool said = false;
+        if (nv != chunk_min || !said) std::fprintf(stderr, "ds4: DS4_CHUNK_MIN %d (DS4_CHUNK_MIN_FILE)\n", nv);
+        said = true;
+        chunk_min = nv;
+    }
     // --prefill-chunk at most (route() runs in kVlRows-row slabs).  The default stays kVlRows: a 16384-token chunk
     // reads a 16K prompt's experts once instead of twice (V100: 461.8 -> 321.3 s, 736 -> 506 GB read) but its buffers
     // take ~1.9 GB of VRAM experts (745 -> 644 on a 32 GB V100) from every decoded token
@@ -28253,6 +28272,7 @@ bool Model::feed_plan(int n, int logits_rows, int slot, FeedPlan& plan) {
 }
 bool Model::feed_release(std::string& err) {
     Impl& p = *p_;
+    p.chunk_min_refresh();   // (DS4_CHUNK_MIN_FILE)
     p.eg_ahead_end();   // (a read in parts that ended: rows read ahead for a part that does not come - into the cache)
     if (!p.lend_held.load(std::memory_order_relaxed)) return true;
     if (p.borrow_end()) return true;
