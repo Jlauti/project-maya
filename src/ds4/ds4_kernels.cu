@@ -813,11 +813,70 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_rows_kernel(const TW* __res
             if (lane == 0) y[(size_t) (t0 + t) * ldy + row] = s;
         }
 }
-// DS4_ROUTER_T: the prompt kernel's tokens a block, 8 (as before) or 32; DS4_ROUTER_T_FILE's first number instead,
-// read at each prompt's release (router_t_refresh)
+// (local, DS4_ROUTER_T=4) the rows kernel with RB router rows a warp: warp w of block b takes rows (b * 8 + w) * RB ..
+// + RB - 1, each x float4 read from shared memory once for its RB rows (and x read from L2 once per 8 RB rows, not 8).
+// Each (token, row) still sums a lane's float4s c = lane + 32 j in order, x y z w, then the warp's sum: the served
+// kernel's bits (c/rtbench.hip: byte-identical at T 2 .. 16384; on an XTX, 512 x 4096 BF16, T 6262 4.16 -> 1.74 ms)
+template <typename TW, int KT, int KK, int RB>
+__global__ void __launch_bounds__(kThreads) gemv_f32_rows_rb_kernel(const TW* __restrict__ W, const float* __restrict__ x,
+                                                                    int n, int k, int T, float* __restrict__ y, int ldy) {
+    static_assert(KK % 32 == 0, "a lane's float4s in the one-token kernel's order");
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float4 xs[KT][KK];
+    const int lane = threadIdx.x & 31, row0 = (blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5)) * RB;
+    const int t0 = blockIdx.y * KT, nt = min(KT, T - t0), k4 = k / 4;
+    const TW* w[RB];
+#pragma unroll
+    for (int r = 0; r < RB; ++r) w[r] = W + (size_t) min(row0 + r, n - 1) * k;
+    float acc[RB][KT];
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < KT; ++t) acc[r][t] = 0.0f;
+    for (int c0 = 0; c0 < k4; c0 += KK) {
+        const int nc = min(KK, k4 - c0);
+        __syncthreads();
+        for (int i = (int) threadIdx.x; i < KT * KK; i += kThreads) {
+            const int t = i / KK, c = i % KK;
+            if (t < nt && c < nc) xs[t][c] = ((const float4*) (x + (size_t) (t0 + t) * k))[c0 + c];
+        }
+        __syncthreads();
+        for (int c = lane; c < nc; c += 32) {
+            float4 a[RB];
+#pragma unroll
+            for (int r = 0; r < RB; ++r) a[r] = gate_ld(w[r], c0 + c);
+#pragma unroll
+            for (int t = 0; t < KT; ++t) {
+                const float4 b = xs[t][c];
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    acc[r][t] = fmaf(a[r].x, b.x, acc[r][t]);
+                    acc[r][t] = fmaf(a[r].y, b.y, acc[r][t]);
+                    acc[r][t] = fmaf(a[r].z, b.z, acc[r][t]);
+                    acc[r][t] = fmaf(a[r].w, b.w, acc[r][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+        if (row0 + r < n)
+#pragma unroll
+            for (int t = 0; t < KT; ++t)
+                if (t < nt) {
+                    const float v = warp_sum(acc[r][t]);
+                    if (lane == 0) y[(size_t) (t0 + t) * ldy + row0 + r] = v;
+                }
+}
+// DS4_ROUTER_T: the prompt kernel's tokens a block, 8 (as before) or 32; (local) 4: gemv_f32_rows_rb_kernel, 4 rows a
+// warp - 16 tokens a block (KK 64) from 256 tokens, 4 a block (KK 128) below.  A prompt chunk's rows only (T > kWin):
+// windows and decode keep the rows kernel (no gain there).  DS4_ROUTER_T_FILE's first number instead, read at each
+// prompt's release (router_t_refresh)
 static int g_router_t = [] {
     const char* v = std::getenv("DS4_ROUTER_T");
-    return v != nullptr && std::atoi(v) == 32 ? 32 : 8;
+    const int x = v != nullptr ? std::atoi(v) : 8;
+    return x == 32 || x == 4 ? x : 8;
 }();
 // (DS4_ROUTE_FUSE=2, a decode window: T 2 .. kWin) two gemv_f32_rows_kernel launches in one grid - its first
 // cdiv(n0, 8) blocks are W0's rows into y0, the rest W1's into y1, each block gemv_f32_rows_kernel's code for its
@@ -4162,7 +4221,14 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
     }();
     if (T == 1 || (T > 0 && (rows_env == 0 || (rows_env == 2 && T <= kWin))))
         pdl_launch(gemv_f32_kernel<TW>, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
-    else if (T > 1 && g_router_t == 32 && T > kWin)
+    else if (T > 1 && g_router_t == 4 && T > kWin) {
+        if (T >= 256)
+            pdl_launch(gemv_f32_rows_rb_kernel<TW, 16, 64, 4>, dim3(cdiv(n, kThreads / 32 * 4), cdiv(T, 16)), kThreads, 0,
+                       s, W, x, n, k, T, y, ldy);
+        else
+            pdl_launch(gemv_f32_rows_rb_kernel<TW, 4, 128, 4>, dim3(cdiv(n, kThreads / 32 * 4), cdiv(T, 4)), kThreads, 0,
+                       s, W, x, n, k, T, y, ldy);
+    } else if (T > 1 && g_router_t == 32 && T > kWin)
         pdl_launch(gemv_f32_rows_kernel<TW, 32, 32>, dim3(cdiv(n, kThreads / 32), cdiv(T, 32)), kThreads, 0, s, W, x, n,
                    k, T, y, ldy);
     else if (T > 1)
@@ -4188,7 +4254,7 @@ void router_t_refresh() {
         if (std::fscanf(fp, "%d", &v) != 1) v = -1;
         std::fclose(fp);
     }
-    const int nv = v == 32 ? 32 : 8;
+    const int nv = v == 32 || v == 4 ? v : 8;
     static bool said = false;
     if (nv != g_router_t || !said) std::fprintf(stderr, "ds4: DS4_ROUTER_T %d (DS4_ROUTER_T_FILE)\n", nv);
     said = true;
