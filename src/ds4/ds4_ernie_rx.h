@@ -58,12 +58,21 @@ typedef struct ernx_api {
     /// naming it fails until the copy is done), the copy goes through a pinned buffer on a stream of its own, and the
     /// call returns when it has landed.  One refill at a time a context, from one thread.
     int (*upload_slot)(void* ctx, uint32_t slot, const void* blob, size_t bytes, char* err, size_t n);
+    /// (version 4, local) A prompt chunk's experts on the helper, blocking: n_exp experts (their slots), expert i owning
+    /// the pairs [bounds[i], bounds[i + 1]) (bounds[0] = 0, each range not empty); pair p's input is x row idx[p] (x
+    /// [rows][dim] F32) and out[p][dim] its expert's output, unweighted - the prompt path's set kernels (ds4_gguf's
+    /// set_gate_up / set_down), the experts gathered side by side a piece at a time.  x and out may be the caller's
+    /// pinned memory (the same runtime).  One call at a time a device (the contexts of a card share the scratch).
+    int (*run_set)(void* ctx, uint32_t n_exp, const uint32_t* slots, const int32_t* bounds, uint32_t rows,
+                   const int32_t* idx, const float* x, float* out, char* err, size_t n);
 } ernx_api;
 
 /// a version 1 library's ernx_api: up to destroy
 #define ERNX_API_V1_SIZE offsetof(ernx_api, submit_rows)
 /// a version 2 library's ernx_api: up to device
 #define ERNX_API_V2_SIZE offsetof(ernx_api, upload_slot)
+/// a version 3 library's ernx_api: up to upload_slot
+#define ERNX_API_V3_SIZE offsetof(ernx_api, run_set)
 
 typedef const ernx_api* (*ernx_get_api_fn)(uint32_t version);
 

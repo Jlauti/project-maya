@@ -836,6 +836,11 @@ struct Chunk {
     long long pc_experts = 0, pc_rows = 0, pc_layers = 0;
     double pc_ms = 0.0, pc_wait_ms = 0.0;
     double pc_link = 0.0;   // (DS4_PREFILL_CPU: this device's host-to-device link, bytes a second; 0: not measured)
+    // (local, D1: DS4_RX_PREFILL) the helper card's share of a TP layer's chunk on the lead: its thread (rows
+    // [the CPU share's end, pc_r1) of pc_y), a run's counts
+    std::thread rx_pf_th;
+    long long rx_pf_layers = 0, rx_pf_experts = 0, rx_pf_pairs = 0, rx_pf_fails = 0, rx_pf_chk_n = 0;
+    double rx_pf_ms = 0.0, rx_pf_wait_ms = 0.0, rx_pf_cpu_ms = 0.0, rx_pf_chk_max = 0.0, rx_pf_chk_sum = 0.0;
     // (DS4_PREFILL_CPU on a tensor-parallel group, tpc_plan) the layer's virtual slots with the CPU share's experts
     // moved to tail slots past the stream's (pinned, n_exp); the choices' hash and count, the same on every member
     int* tpc_vs = nullptr;
@@ -7897,14 +7902,30 @@ struct Model::Impl {
         c.tpc_hash = 0;
         c.pc_layers = c.pc_experts = c.pc_rows = 0;
         c.pc_ms = c.pc_wait_ms = 0.0;
+        if (c.rx_pf_layers > 0 || c.rx_pf_fails > 0) {   // (local, D1)
+            std::fprintf(stderr, "DS4_RX_PF_RUN gpu=%d f=%.2f layers=%lld experts=%lld pairs=%lld rx_ms=%.1f wait_ms=%.1f "
+                                 "fails=%lld cpu_fb_ms=%.1f", gpu, rx_pf_pass, c.rx_pf_layers, c.rx_pf_experts,
+                         c.rx_pf_pairs, c.rx_pf_ms, c.rx_pf_wait_ms, c.rx_pf_fails, c.rx_pf_cpu_ms);
+            if (c.rx_pf_chk_n > 0)
+                std::fprintf(stderr, " chk_rows=%lld chk_max=%.3g chk_mean=%.3g", c.rx_pf_chk_n, c.rx_pf_chk_max,
+                             c.rx_pf_chk_sum / (double) c.rx_pf_chk_n);
+            std::fprintf(stderr, "\n");
+        }
+        c.rx_pf_layers = c.rx_pf_experts = c.rx_pf_pairs = c.rx_pf_fails = c.rx_pf_chk_n = 0;
+        c.rx_pf_ms = c.rx_pf_wait_ms = c.rx_pf_cpu_ms = c.rx_pf_chk_max = c.rx_pf_chk_sum = 0.0;
     }
     // after the layer's streamed and VRAM experts: the CPU share's outputs into the sums (in pieces of c.C rows)
     // (local, ERNIE-5.5: TR rows of KP picks, W wide, as tpc_plan's; 0: T, l.k_exp, g.dim)
     bool pcpu_finish(Dev& d, Chunk& c, const Layer& l, int T, std::string& err, int TR = 0, int KP = 0, int W = 0) {
-        if (!c.pc_th.joinable()) return true;
+        if (!c.pc_th.joinable() && !c.rx_pf_th.joinable()) return true;
         const double tw = now_ms();
-        c.pc_th.join();
-        c.pc_wait_ms += now_ms() - tw;
+        if (c.pc_th.joinable()) c.pc_th.join();
+        const double tw2 = now_ms();
+        c.pc_wait_ms += tw2 - tw;
+        if (c.rx_pf_th.joinable()) {   // (local, D1: the helper's share, rows behind the CPU's - one range)
+            c.rx_pf_th.join();
+            c.rx_pf_wait_ms += now_ms() - tw2;
+        }
         const int D = W > 0 ? W : g.dim;
         if (TR <= 0) TR = T;
         if (KP <= 0) KP = l.k_exp;
@@ -7923,6 +7944,97 @@ struct Model::Impl {
         c.pc_v0 = INT_MAX;
         (void) err;
         return true;
+    }
+
+    // (DS4_PREFILL_CPU) a share's experts (expert, tail slot) on the CPU lane from the chunk's inputs read back (pc_x,
+    // pc_tok): sorted row r's output to y + (r - r0) D; the lane's time, ms (local, D1: the CPU share's thread, and the
+    // helper's share when the helper fails or is checked)
+    double pcpu_lane(const Layer& L0, Chunk& c, const std::vector<std::pair<int, int>>& ex, const std::vector<int>& b2,
+                     int D, float* y, int r0) {
+        std::unique_lock<std::recursive_mutex> lk(lane_mu, std::try_to_lock);
+        if (!lk.owns_lock()) {
+            pcpu_busy.fetch_add(1, std::memory_order_relaxed);
+            lk.lock();
+        }
+        const double t0 = now_ms();
+        std::vector<Ent> ents;
+        std::vector<int> slot_row;
+        int slots = 0;
+        auto flush = [&] {
+            if (ents.empty()) return;
+            cpu_experts(L0, c.pc_x, ents, (size_t) D);
+            for (int sl = 0; sl < slots; ++sl)
+                std::memcpy(y + (size_t) slot_row[(size_t) sl] * D, c_yd.data() + (size_t) sl * D, (size_t) D * 4);
+            ents.clear();
+            slot_row.clear();
+            slots = 0;
+        };
+        for (const auto& x : ex) {
+            const int rb = b2[(size_t) x.second], re = b2[(size_t) x.second + 1];
+            for (int r = rb; r < re;) {
+                const int n = std::min(re - r, kc::kExl3CpuMaxN);
+                if (slots + n > kSlots) flush();
+                Ent en;
+                en.e = x.first;
+                en.n = n;
+                en.slot0 = slots;
+                for (int i = 0; i < n; ++i) {
+                    en.tok[i] = c.pc_tok[r + i];
+                    slot_row.push_back(r + i - r0);
+                }
+                slots += n;
+                ents.push_back(en);
+                r += n;
+            }
+        }
+        flush();
+        return now_ms() - t0;
+    }
+    // (local, D1) the lead's helper share of a layer: experts ex (expert, tail slot) in the helper's slots sl, their
+    // rows [r0, pc_r1) of pc_y; on a failure the CPU lane computes them (the run's later layers try the helper again -
+    // the members plan alike - the next run's plan leaves it out); DS4_RX_PF_CHECK: the CPU lane's too, compared
+    void rx_pf_run(const Layer& L0, Chunk& c, const std::vector<std::pair<int, int>>& ex,
+                   const std::vector<uint32_t>& sl, const std::vector<int>& b2, int D, int TR, int r0, double est) {
+        const double t0 = now_ms();
+        std::vector<int32_t> bnd(1, 0), idx;
+        bnd.reserve(ex.size() + 1);
+        for (const auto& x : ex) {
+            for (int r = b2[(size_t) x.second]; r < b2[(size_t) x.second + 1]; ++r) idx.push_back(c.pc_tok[r]);
+            bnd.push_back((int32_t) idx.size());
+        }
+        float* y = c.pc_y + (size_t) (r0 - c.pc_r0) * D;
+        char msg[256] = {};
+        const bool ok = !idx.empty() &&
+                        rx_api->run_set(rx_ctx[(size_t) L0.rx_ctx], (uint32_t) ex.size(), sl.data(), bnd.data(),
+                                        (uint32_t) TR, idx.data(), c.pc_x, y, msg, sizeof msg) == 0;
+        const double ms = now_ms() - t0;
+        c.rx_pf_ms += ms;
+        if (rx_pf_cfg().trace)
+            std::fprintf(stderr, "DS4_RX_PF_LAYER il=%d rows=%d experts=%zu pairs=%zu ms=%.2f est=%.2f%s\n", L0.il, TR,
+                         ex.size(), idx.size(), ms, est, ok ? "" : " failed");
+        if (!ok) {
+            ++c.rx_pf_fails;
+            if (!rx_pf_dead.exchange(true))
+                std::fprintf(stderr, "ds4: DS4_RX_PREFILL: the helper's prompt set failed (%s) - its shares on the CPU "
+                                     "lane, the helper left out from the next run\n", msg);
+            c.rx_pf_cpu_ms += pcpu_lane(L0, c, ex, b2, D, c.pc_y, c.pc_r0);
+            return;
+        }
+        if (!rx_pf_cfg().check) return;
+        std::vector<float> ref(idx.size() * (size_t) D);
+        pcpu_lane(L0, c, ex, b2, D, ref.data(), r0);
+        for (size_t p = 0; p < idx.size(); ++p) {
+            double num = 0, den = 0;
+            for (int i = 0; i < D; ++i) {
+                const double a = y[p * (size_t) D + (size_t) i], b = ref[p * (size_t) D + (size_t) i];
+                num += (a - b) * (a - b);
+                den += b * b;
+            }
+            const double rel = std::isfinite(num) ? std::sqrt(num / std::max(den, 1e-30)) : 1e30;
+            c.rx_pf_chk_max = std::max(c.rx_pf_chk_max, rel);
+            c.rx_pf_chk_sum += rel;
+            ++c.rx_pf_chk_n;
+        }
     }
 
     // DS4_PREFILL_CPU on a tensor-parallel group (local port of #959 to the stream path a TP group takes, not the
@@ -7963,21 +8075,82 @@ struct Model::Impl {
         const double exp_ms = pcpu_exp_ms(*chunks[(size_t) lead.dev], lead);
         const double row_ms = pc_row_ms > 0 ? pc_row_ms : cf.row_ms;
         const int n_items = (int) cand.size();
-        double rows = 0;
-        int j = 0;
-        for (; j < n_items; ++j) {
-            const double cpu_t = (rows + cand[(size_t) j].first) * row_ms;
-            const double pcie_t = (double) (n_items - (j + 1)) * exp_ms;
-            if (cpu_t > pcie_t) break;
-            rows += cand[(size_t) j].first;
+        // the CPU lane's share: of the candidates (fewest rows first) not in skip, the first while the lane's time
+        // stays under the stream's for the rest (n_rest: the candidates the lane and the stream share); i_end: where
+        // it stopped
+        auto cpu_take = [&](const std::vector<char>* skip, int n_rest, double& rows_out, int& i_end) {
+            double rows_c = 0;
+            int jc = 0, i = 0;
+            for (; i < n_items; ++i) {
+                if (skip != nullptr && (*skip)[(size_t) cand[(size_t) i].second]) continue;
+                const double cpu_t = (rows_c + cand[(size_t) i].first) * row_ms;
+                const double pcie_t = (double) (n_rest - (jc + 1)) * exp_ms;
+                if (cpu_t > pcie_t) break;
+                rows_c += cand[(size_t) i].first;
+                ++jc;
+            }
+            rows_out = rows_c;
+            i_end = i;
+            return jc;
+        };
+        // (local, D1: DS4_RX_PREFILL) the helper card's share first: of the candidates it holds (fewest rows first)
+        // the first h, h the least for which the helper's estimated time (rx_pf_cfg's model over the run's f) reaches
+        // the stream's and the CPU lane's, the lane's share taken again from the rest - or h - 1 when that plan's
+        // longest time is no longer.  The same on every member: b, the constants, the slot tables (changed between
+        // decode windows only) and the run's f (rx_pf_refresh, before the devices start)
+        std::vector<char> rx_e;
+        std::vector<int> hc;
+        const double rxf = rx_pf_pass;
+        if (rxf > 0 && L0.rx_ctx >= 0 && !L0.rx_slot.empty())
+            for (int i = 0; i < n_items; ++i)
+                if (L0.rx_slot[(size_t) cand[(size_t) i].second] >= 0) hc.push_back(i);
+        int h = 0;
+        double rx_est = 0;
+        if (!hc.empty()) {
+            const RxPfCfg& rc = rx_pf_cfg();
+            rx_e.assign((size_t) L0.n_exp, 0);
+            std::vector<double> hp(hc.size() + 1, 0.0);   // (the first n's pairs)
+            for (size_t i = 0; i < hc.size(); ++i) hp[i + 1] = hp[i] + cand[(size_t) hc[i]].first;
+            auto t_rx = [&](int n) {
+                return n == 0 ? 0.0 : (rc.fix_ms + TR * rc.in_ms + n * rc.exp_ms + hp[(size_t) n] * rc.row_ms) / rxf;
+            };
+            auto t_rest = [&](int n) {   // (the stream's and the lane's, the helper taking the first n)
+                std::fill(rx_e.begin(), rx_e.end(), 0);
+                for (int i = 0; i < n; ++i) rx_e[(size_t) cand[(size_t) hc[(size_t) i]].second] = 1;
+                double r = 0;
+                int ie = 0;
+                const int jc = cpu_take(&rx_e, n_items - n, r, ie);
+                return std::max((double) (n_items - n - jc) * exp_ms, r * row_ms);
+            };
+            int lo = 0, hi = (int) hc.size();
+            if (t_rx(hi) < t_rest(hi)) lo = hi;
+            else
+                while (lo < hi) {   // (the least n whose helper time reaches the others')
+                    const int mid = (lo + hi) / 2;
+                    if (t_rx(mid) >= t_rest(mid)) hi = mid;
+                    else lo = mid + 1;
+                }
+            h = lo;
+            if (h > 0 && std::max(t_rx(h - 1), t_rest(h - 1)) <= std::max(t_rx(h), t_rest(h))) --h;
+            std::fill(rx_e.begin(), rx_e.end(), 0);
+            for (int i = 0; i < h; ++i) rx_e[(size_t) cand[(size_t) hc[(size_t) i]].second] = 1;
+            rx_est = t_rx(h) * rxf;
+            if (h == 0) rx_e.clear();
         }
-        if (j == 0) return true;
+        double rows = 0;
+        int i_end = 0;
+        const int j = cpu_take(rx_e.empty() ? nullptr : &rx_e, n_items - h, rows, i_end);
+        if (j == 0 && h == 0) return true;
         std::vector<char> cpu_e((size_t) L0.n_exp, 0);
-        for (int i = 0; i < j; ++i) cpu_e[(size_t) cand[(size_t) i].second] = 1;
+        for (int i = 0; i < i_end; ++i) {
+            const int e = cand[(size_t) i].second;
+            if (rx_e.empty() || !rx_e[(size_t) e]) cpu_e[(size_t) e] = 1;
+        }
         if (!pcpu_grow(c.tpc_vs, c.tpc_vs_n, (size_t) L0.n_exp * 4, err)) return false;
         std::memcpy(c.tpc_vs, vs, (size_t) L0.n_exp * 4);
         int v = n_vs;
-        std::vector<std::pair<int, int>> ex;   // (expert, its tail slot)
+        std::vector<std::pair<int, int>> ex, rx_ex;   // (expert, its tail slot): the CPU lane's, then the helper's
+        std::vector<uint32_t> rx_sl;                  // (the helper's slots)
         for (int e : L0.host_list)   // (index order)
             if (cpu_e[(size_t) e]) {
                 c.tpc_vs[e] = v;
@@ -7985,8 +8158,19 @@ struct Model::Impl {
                 c.tpc_hash = (c.tpc_hash ^ (unsigned long long) (L0.il * 1024 + e)) * 1099511628211ull;
                 ++v;
             }
+        const int n_vs1 = v;
+        if (!rx_e.empty())
+            for (int e : L0.host_list)
+                if (rx_e[(size_t) e]) {
+                    c.tpc_vs[e] = v;
+                    rx_ex.push_back({e, v});
+                    rx_sl.push_back((uint32_t) L0.rx_slot[(size_t) e]);
+                    c.tpc_hash = (c.tpc_hash ^ ((unsigned long long) (L0.il * 1024 + e) | (1ull << 40))) *
+                                 1099511628211ull;
+                    ++v;
+                }
         const int n_vs2 = v;
-        c.tpc_choices += j;
+        c.tpc_choices += j + h;
         cudaStream_t s = d.st;
         CK(cudaMemcpyAsync(l.vs_dev, c.tpc_vs, (size_t) L0.n_exp * 4, cudaMemcpyHostToDevice, s));
         moe_sort(c.ridx, TR, KP, l.vs_dev, n_vs2, c.bounds, c.row_tok, c.pos, s);
@@ -8002,58 +8186,31 @@ struct Model::Impl {
         }
         CK(cudaStreamSynchronize(s));
         b2.assign(c.bounds_pin, c.bounds_pin + n_vs2 + 1);
-        ++c.pc_layers;
-        c.pc_experts += j;
-        c.pc_rows += b2[(size_t) n_vs2] - b2[(size_t) n_vs];
+        if (j > 0) {
+            ++c.pc_layers;
+            c.pc_experts += j;
+            c.pc_rows += b2[(size_t) n_vs1] - b2[(size_t) n_vs];
+        }
         if (!lead_m) return true;
         c.pc_v0 = n_vs;
         c.pc_r0 = b2[(size_t) n_vs];
-        c.pc_r1 = b2[(size_t) n_vs2];
+        const int cpu_r1 = b2[(size_t) n_vs1];
+        c.pc_r1 = b2[(size_t) n_vs2];   // (pcpu_finish adds both shares' rows: one range)
         if (c.pc_ev_set) CK(cudaEventSynchronize(c.pc_ev));   // (the last layer's outputs uploaded from pc_y)
         if (!pcpu_grow(c.pc_y, c.pc_y_n, (size_t) std::max(1, c.pc_r1 - c.pc_r0) * D * 4, err)) return false;
         const Layer* lp = &L0;   // (the group's layer: the whole expert, from the lane's RAM copy)
         Chunk* cp = &c;
-        c.pc_th = std::thread([this, lp, cp, ex = std::move(ex), b2c = b2, D] {
-            std::unique_lock<std::recursive_mutex> lk(lane_mu, std::try_to_lock);
-            if (!lk.owns_lock()) {
-                pcpu_busy.fetch_add(1, std::memory_order_relaxed);
-                lk.lock();
-            }
-            const double t0 = now_ms();
-            std::vector<Ent> ents;
-            std::vector<int> slot_row;
-            int slots = 0;
-            auto flush = [&] {
-                if (ents.empty()) return;
-                cpu_experts(*lp, cp->pc_x, ents, (size_t) D);
-                for (int sl = 0; sl < slots; ++sl)
-                    std::memcpy(cp->pc_y + (size_t) slot_row[(size_t) sl] * D, c_yd.data() + (size_t) sl * D,
-                                (size_t) D * 4);
-                ents.clear();
-                slot_row.clear();
-                slots = 0;
-            };
-            for (const auto& x : ex) {
-                const int rb = b2c[(size_t) x.second], re = b2c[(size_t) x.second + 1];
-                for (int r = rb; r < re;) {
-                    const int n = std::min(re - r, kc::kExl3CpuMaxN);
-                    if (slots + n > kSlots) flush();
-                    Ent en;
-                    en.e = x.first;
-                    en.n = n;
-                    en.slot0 = slots;
-                    for (int i = 0; i < n; ++i) {
-                        en.tok[i] = cp->pc_tok[r + i];
-                        slot_row.push_back(r + i - cp->pc_r0);
-                    }
-                    slots += n;
-                    ents.push_back(en);
-                    r += n;
-                }
-            }
-            flush();
-            cp->pc_ms += now_ms() - t0;
-        });
+        if (!rx_ex.empty()) {
+            ++c.rx_pf_layers;
+            c.rx_pf_experts += h;
+            c.rx_pf_pairs += c.pc_r1 - cpu_r1;
+            c.rx_pf_th = std::thread([this, lp, cp, rx_ex = std::move(rx_ex), rx_sl = std::move(rx_sl), b2c = b2, D, TR,
+                                      cpu_r1, rx_est] { rx_pf_run(*lp, *cp, rx_ex, rx_sl, b2c, D, TR, cpu_r1, rx_est); });
+        }
+        if (!ex.empty())
+            c.pc_th = std::thread([this, lp, cp, ex = std::move(ex), b2c = b2, D] {
+                cp->pc_ms += pcpu_lane(*lp, *cp, ex, b2c, D, cp->pc_y, cp->pc_r0);
+            });
         return true;
     }
 
@@ -20730,8 +20887,9 @@ struct Model::Impl {
                 if (e >= 0 && e < ne) ++gr[(size_t) e];
             }
         std::vector<std::pair<int, int>> cand;   // (-rows, expert)
+        const bool rx_skip = rx_pf_pass > 0 && N0.rx_ctx >= 0 && !N0.rx_slot.empty();   // (local, D1)
         for (int e : N0.host_list)
-            if (gr[(size_t) e] > 0) cand.push_back({-gr[(size_t) e], e});
+            if (gr[(size_t) e] > 0 && !(rx_skip && N0.rx_slot[(size_t) e] >= 0)) cand.push_back({-gr[(size_t) e], e});
         std::sort(cand.begin(), cand.end());
         const int n = std::min({(int) cand.size(), c.pre_cap, pregate_n_live()});
         if (n <= 0) return true;
@@ -20980,6 +21138,7 @@ struct Model::Impl {
                 Chunk& c;
                 ~TpcJoin() {
                     if (c.pc_th.joinable()) c.pc_th.join();
+                    if (c.rx_pf_th.joinable()) c.rx_pf_th.join();
                 }
             } tpc_join{c};
             const bool tpc = !b2.empty();
@@ -21486,6 +21645,7 @@ struct Model::Impl {
             if (!flow_layer(d, c, L0, mi, wp.k, T, b2.empty() ? b : b2, err, rhp ? &rh_vt : nullptr) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err))) {
                 if (c.pc_th.joinable()) c.pc_th.join();
+                if (c.rx_pf_th.joinable()) c.rx_pf_th.join();
                 c.pc_v0 = INT_MAX;
                 return false;
             }
@@ -21517,6 +21677,7 @@ struct Model::Impl {
             Chunk& c;
             ~TpcJoin() {
                 if (c.pc_th.joinable()) c.pc_th.join();
+                if (c.rx_pf_th.joinable()) c.rx_pf_th.join();
             }
         } tpc_join{c};
         const bool tpc = !b2.empty();
@@ -24078,6 +24239,7 @@ struct Model::Impl {
             part_failed = true;
             return false;
         }
+        rx_pf_refresh();   // (local, D1: DS4_RX_PREFILL / DS4_RX_PF_FILE - the run's f, the same for every member)
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
@@ -25315,6 +25477,59 @@ struct Model::Impl {
     int rx_dev = -1, rx_held = 0;
     size_t rx_pool_bytes = 0;
     bool rx_v3 = false;   // (local: the library has upload_slot - DS4_RX_TIER)
+    // (local, D1) DS4_RX_PREFILL=f (unset or 0: off; a version 4 library): on an ERNIE TP group's chunked passes the
+    // helper card computes the experts it holds among a layer's CPU-lane ones (tpc_plan's three-way split: the helper,
+    // the CPU lane, the stream), its outputs added with the CPU share's by the lead.  Its time a layer is estimated as
+    // DS4_RX_PF_FIX_MS + rows x DS4_RX_PF_IN_MS + experts x DS4_RX_PF_EXP_MS + pairs x DS4_RX_PF_ROW_MS, over f (f < 1:
+    // a margin).  DS4_RX_PF_FILE: f read before each run instead (its first number; no file: 0).  DS4_RX_PF_CHECK=1:
+    // the CPU lane computes the helper's share too and the run's line gives the rows' relative L2 error;
+    // DS4_RX_PF_TRACE=1: a line a layer (DS4_RX_PF_LAYER)
+    struct RxPfCfg {
+        double frac = 0.0;
+        double fix_ms = 0.2, in_ms = 0.0014, exp_ms = 0.03, row_ms = 0.006;
+        bool check = false, trace = false;
+        const char* file = nullptr;
+    };
+    static const RxPfCfg& rx_pf_cfg() {
+        static const RxPfCfg c = [] {
+            RxPfCfg r;
+            auto num = [](const char* k, double& v) {
+                if (const char* e = ds4_env(k)) v = std::max(0.0, std::atof(e));
+            };
+            num("DS4_RX_PREFILL", r.frac);
+            num("DS4_RX_PF_FIX_MS", r.fix_ms);
+            num("DS4_RX_PF_IN_MS", r.in_ms);
+            num("DS4_RX_PF_EXP_MS", r.exp_ms);
+            num("DS4_RX_PF_ROW_MS", r.row_ms);
+            const char* ch = ds4_env("DS4_RX_PF_CHECK");
+            r.check = ch != nullptr && std::atoi(ch) != 0;
+            const char* tr = ds4_env("DS4_RX_PF_TRACE");
+            r.trace = tr != nullptr && std::atoi(tr) != 0;
+            r.file = ds4_env("DS4_RX_PF_FILE");
+            if (r.file != nullptr && !*r.file) r.file = nullptr;
+            return r;
+        }();
+        return c;
+    }
+    bool rx_v4 = false;                    // (the library has run_set)
+    std::atomic<bool> rx_pf_dead{false};   // (a run_set failed: off from the next run)
+    double rx_pf_pass = 0.0;               // (the run's f: set before the devices start, read by every member)
+    void rx_pf_refresh() {
+        const RxPfCfg& rc = rx_pf_cfg();
+        double f = rc.frac;
+        if (rc.file != nullptr) {
+            f = 0.0;
+            if (FILE* fp = std::fopen(rc.file, "r")) {
+                if (std::fscanf(fp, "%lf", &f) != 1) f = 0.0;
+                std::fclose(fp);
+            }
+            f = std::max(0.0, f);
+        }
+        if (!rx_v4 || rx_dead || rx_pf_dead.load() || rx_ctx.empty()) f = 0.0;
+        if (f != rx_pf_pass && (rc.file != nullptr || rx_pf_pass > 0))
+            std::fprintf(stderr, "ds4: DS4_RX_PREFILL %.2f%s\n", f, rc.file != nullptr ? " (DS4_RX_PF_FILE)" : "");
+        rx_pf_pass = f;
+    }
     // (DS4_RX_TIER) each pool's slots: (layer, expert); (-1, -1) free, (-3, -3) a refill queued, (-2, -2) lost.  An
     // expert queued for a refill has rx_slot kRxQueued until it lands
     static constexpr int kRxQueued = -5;
@@ -25574,8 +25789,10 @@ struct Model::Impl {
 #else
         void* h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
         auto fn = h ? reinterpret_cast<ernx_get_api_fn>(dlsym(h, "ernx_get_api")) : nullptr;
-        rx_api = fn ? fn(3) : nullptr;   // (local: version 3's upload_slot for DS4_RX_TIER)
-        rx_v3 = rx_api != nullptr && rx_api->version >= 3 && rx_api->size >= sizeof(ernx_api);
+        rx_api = fn ? fn(4) : nullptr;   // (local, D1: version 4's run_set for DS4_RX_PREFILL)
+        rx_v4 = rx_api != nullptr && rx_api->version >= 4 && rx_api->size >= sizeof(ernx_api);
+        if (!rx_v4) rx_api = fn ? fn(3) : nullptr;   // (local: version 3's upload_slot for DS4_RX_TIER)
+        rx_v3 = rx_api != nullptr && rx_api->version >= 3 && rx_api->size >= ERNX_API_V3_SIZE;
         if (!rx_v3) rx_api = fn ? fn(2) : nullptr;   // (local: version 2's submit_rows for verify windows; a version 1 library steps only)
         rx_v2 = rx_api != nullptr && rx_api->version >= 2 && rx_api->size >= ERNX_API_V2_SIZE;
         if (!rx_v2) rx_api = fn ? fn(1) : nullptr;
@@ -25676,6 +25893,15 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: DS4_ERNIE_RX: verify windows %s\n",
                          rx_v2 && rx_win_on() ? "on the helper too (submit_rows)"
                                               : rx_v2 ? "on the CPU lane (DS4_RX_WIN=0)" : "on the CPU lane (a version 1 library)");
+        if (!rx_ctx.empty() && (rx_pf_cfg().frac > 0 || rx_pf_cfg().file != nullptr)) {   // (local, D1)
+            const RxPfCfg& rc = rx_pf_cfg();
+            std::fprintf(stderr, "ds4: DS4_RX_PREFILL: %s (f %.2f%s; a layer %.2f ms + %.4f a row + %.3f an expert + "
+                                 "%.4f a pair%s)\n",
+                         rx_v4 ? "the helper takes the experts it holds among a TP layer's CPU-lane ones on the chunked "
+                                 "passes" : "needs a version 4 library - off",
+                         rc.frac, rc.file != nullptr ? ", DS4_RX_PF_FILE before each run" : "", rc.fix_ms, rc.in_ms,
+                         rc.exp_ms, rc.row_ms, rc.check ? "; checked against the CPU lane" : "");
+        }
         if (!rx_ctx.empty()) {
             rx_th = std::thread([this] { rx_loop(); });
             rx_stop.f = [this] {

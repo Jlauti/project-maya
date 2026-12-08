@@ -31,6 +31,8 @@ namespace x3 = maya::kernels::exl3;
 
 constexpr int kMax = 16, kCall = 8;   // experts a submit; a kernel call's (the token path's plan width)
 constexpr int kRows = 16, kLaunch = kRows * 2;   // (submit_rows: rows a submit; kernel calls, kMax / kCall a row)
+constexpr int kPieceExp = 16;      // (version 4, run_set) experts a piece: gathered side by side, the set kernels' stride
+constexpr int kPiecePairs = 2048;  // ... and its pairs at most (the FP16 hidden rows' scratch; a busier expert in parts)
 
 struct GpuError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -44,6 +46,15 @@ void require(bool b, const char* msg) {
 int message(const char* s, char* err, size_t n) {
     if (err && n) std::snprintf(err, n, "%s", s);
     return 1;
+}
+struct NoMem : std::runtime_error {   // (an allocation that failed: not a runtime failure - the context stays usable)
+    using std::runtime_error::runtime_error;
+};
+void ck_mem(cudaError_t e) {
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        throw NoMem(std::string("helper scratch: ") + cudaGetErrorString(e));
+    }
 }
 struct DevScope {
     int old = -1;
@@ -130,6 +141,54 @@ int create(const ernx_config* cfg, void** opaque, char* err, size_t n) {
     }
 }
 
+// (version 4) the prompt sets' scratch, one a device: the contexts of a card share it, run_set holding its lock
+struct SetScratch {
+    std::mutex mu;
+    bool init = false;
+    cudaStream_t s = nullptr, so = nullptr;   // the kernels; the outputs' copies back as each piece ends
+    float *x = nullptr, *y = nullptr;
+    int *idx = nullptr, *bnd = nullptr;
+    unsigned long long* src = nullptr;
+    uint16_t* h = nullptr;
+    unsigned char* w = nullptr;   // a piece's experts' blobs side by side
+    size_t x_n = 0, y_n = 0, idx_n = 0, bnd_n = 0, src_n = 0, h_n = 0, w_n = 0;   // bytes
+    int* hbnd = nullptr;          // pinned
+    unsigned long long* hsrc = nullptr;
+    size_t hbnd_n = 0, hsrc_n = 0;
+    std::vector<cudaEvent_t> ev;
+};
+SetScratch& set_scratch(int dev) {
+    static SetScratch S[64];
+    return S[dev & 63];
+}
+template <class P>
+void dgrow(P*& p, size_t& have, size_t want) {
+    if (have >= want) return;
+    if (p != nullptr) ck(cudaFree(p));
+    p = nullptr;
+    have = 0;
+    const size_t n = want + want / 4;
+    ck_mem(cudaMalloc(reinterpret_cast<void**>(&p), n));
+    have = n;
+}
+template <class P>
+void hgrow(P*& p, size_t& have, size_t want) {
+    if (have >= want) return;
+    if (p != nullptr) ck(cudaFreeHost(p));
+    p = nullptr;
+    have = 0;
+    const size_t n = want + want / 4;
+    ck_mem(cudaHostAlloc(reinterpret_cast<void**>(&p), n, cudaHostAllocDefault));
+    have = n;
+}
+// a piece's blobs from the pool into the scratch side by side (block row y: member y; 16-byte words)
+__global__ void gather_kernel(const unsigned long long* src, unsigned char* dst, size_t stride, size_t n16) {
+    const uint4* s = reinterpret_cast<const uint4*>(src[blockIdx.y]);
+    uint4* d = reinterpret_cast<uint4*>(dst + (size_t) blockIdx.y * stride);
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (size_t) gridDim.x * blockDim.x)
+        d[i] = s[i];
+}
+
 template <class F>
 int invoke(void* opaque, char* err, size_t n, F fn) {
     if (!opaque) return message("null context", err, n);
@@ -143,7 +202,7 @@ int invoke(void* opaque, char* err, size_t n, F fn) {
     } catch (const GpuError& e) {
         c->poisoned = true;
         return message(e.what(), err, n);
-    } catch (const std::exception& e) {
+    } catch (const std::exception& e) {   // (NoMem too: the context stays usable)
         return message(e.what(), err, n);
     }
 }
@@ -256,6 +315,109 @@ int submit_rows(void* opaque, uint32_t rows, const uint32_t* count, const uint32
     });
 }
 
+// (version 4, local) a prompt chunk's experts: pieces of at most kPieceExp members and kPiecePairs pairs (an expert
+// of more pairs in parts of kPiecePairs, each a member), each gathered into the scratch and run as one set; the
+// outputs copied back on a second stream as each piece ends
+int run_set(void* opaque, uint32_t n_exp, const uint32_t* slots, const int32_t* bounds, uint32_t rows,
+            const int32_t* idx, const float* x, float* out, char* err, size_t n) {
+    return invoke(opaque, err, n, [&](Ctx& c) {
+        require(n_exp >= 1 && slots && bounds && idx && x && out && rows >= 1 && bounds[0] == 0,
+                "bad run_set arguments");
+        for (uint32_t i = 0; i < n_exp; ++i) {
+            require(slots[i] < c.cfg.slots && c.filled[slots[i]], "slot not filled");
+            require(bounds[i + 1] > bounds[i], "bad run_set bounds");
+        }
+        const int P = bounds[n_exp];
+        for (int p = 0; p < P; ++p) require(idx[p] >= 0 && (uint32_t) idx[p] < rows, "bad run_set rows");
+        const int D = c.cfg.dim, FF = c.cfg.ff;
+        struct Mem {
+            uint32_t slot;
+            int p0, p1;
+        };
+        std::vector<Mem> mem;
+        for (uint32_t i = 0; i < n_exp; ++i)
+            for (int p = bounds[i]; p < bounds[i + 1]; p += kPiecePairs)
+                mem.push_back({slots[i], p, std::min<int>(bounds[i + 1], p + kPiecePairs)});
+        std::vector<int> pc(1, 0);   // (the pieces' first members, then the end)
+        {
+            int pairs = 0;
+            for (int m = 0; m < (int) mem.size(); ++m) {
+                const int np = mem[m].p1 - mem[m].p0;
+                if (m > pc.back() && (m - pc.back() >= kPieceExp || pairs + np > kPiecePairs)) {
+                    pc.push_back(m);
+                    pairs = 0;
+                }
+                pairs += np;
+            }
+            pc.push_back((int) mem.size());
+        }
+        const int npc = (int) pc.size() - 1, nm_all = (int) mem.size();
+        SetScratch& S = set_scratch(c.cfg.device);
+        std::lock_guard<std::mutex> lk(S.mu);
+        if (!S.init) {
+            ck(cudaStreamCreateWithFlags(&S.s, cudaStreamNonBlocking));
+            ck(cudaStreamCreateWithFlags(&S.so, cudaStreamNonBlocking));
+            require(gg::prepare(S.s), "scratch");
+            S.init = true;
+        }
+        dgrow(S.x, S.x_n, size_t(rows) * D * 4);
+        dgrow(S.y, S.y_n, size_t(P) * D * 4);
+        dgrow(S.idx, S.idx_n, size_t(P) * 4);
+        dgrow(S.bnd, S.bnd_n, size_t(nm_all + npc) * 4);
+        dgrow(S.src, S.src_n, size_t(nm_all) * 8);
+        dgrow(S.h, S.h_n, size_t(kPiecePairs) * FF * 2);
+        dgrow(S.w, S.w_n, size_t(kPieceExp) * c.stride);
+        hgrow(S.hbnd, S.hbnd_n, size_t(nm_all + npc) * 4);
+        hgrow(S.hsrc, S.hsrc_n, size_t(nm_all) * 8);
+        while ((int) S.ev.size() < npc) {
+            cudaEvent_t e = nullptr;
+            ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+            S.ev.push_back(e);
+        }
+        for (int q = 0; q < npc; ++q) {   // (piece q's bounds at pc[q] + q: its members' first pairs, then its end)
+            int* hb = S.hbnd + pc[q] + q;
+            for (int m = pc[q]; m < pc[q + 1]; ++m) hb[m - pc[q]] = mem[m].p0;
+            hb[pc[q + 1] - pc[q]] = mem[pc[q + 1] - 1].p1;
+        }
+        for (int m = 0; m < nm_all; ++m)
+            S.hsrc[m] = (unsigned long long) (c.pool + size_t(mem[m].slot) * c.stride);
+        ck(cudaMemcpyAsync(S.x, x, size_t(rows) * D * 4, cudaMemcpyHostToDevice, S.s));
+        ck(cudaMemcpyAsync(S.idx, idx, size_t(P) * 4, cudaMemcpyHostToDevice, S.s));
+        ck(cudaMemcpyAsync(S.bnd, S.hbnd, size_t(nm_all + npc) * 4, cudaMemcpyHostToDevice, S.s));
+        ck(cudaMemcpyAsync(S.src, S.hsrc, size_t(nm_all) * 8, cudaMemcpyHostToDevice, S.s));
+        const int e0 = gg::launch_errors();
+        for (int q = 0; q < npc; ++q) {
+            const int m0 = pc[q], nm = pc[q + 1] - m0, r0 = mem[m0].p0, r1 = mem[m0 + nm - 1].p1;
+            int max_rows = 0;
+            for (int m = m0; m < m0 + nm; ++m) max_rows = std::max(max_rows, mem[m].p1 - mem[m].p0);
+            gather_kernel<<<dim3(64, (unsigned) nm), 256, 0, S.s>>>(S.src + m0, S.w, c.stride, c.stride / 16);
+            ck(cudaGetLastError());
+            x3::SetArgs sa;
+            sa.wbase = S.w;
+            sa.stride = c.stride;
+            sa.lay = c.lay;
+            sa.n_exp = nm;
+            sa.bounds = S.bnd + m0 + q;
+            sa.row0 = r0;
+            sa.max_rows = max_rows;
+            sa.n_embd = D;
+            sa.n_ff = FF;
+            sa.limit = c.cfg.beta;
+            gg::set_gate_up(sa, S.x, D, S.idx + r0, S.h, FF, S.s);
+            gg::set_down(sa, S.h, FF, S.y + size_t(r0) * D, D, S.s);
+            ck(cudaGetLastError());
+            ck(cudaEventRecord(S.ev[q], S.s));
+            ck(cudaStreamWaitEvent(S.so, S.ev[q], 0));
+            ck(cudaMemcpyAsync(out + size_t(r0) * D, S.y + size_t(r0) * D, size_t(r1 - r0) * D * 4,
+                               cudaMemcpyDeviceToHost, S.so));
+        }
+        ck(cudaStreamSynchronize(S.so));
+        ck(cudaStreamSynchronize(S.s));
+        require(gg::launch_errors() == e0, "a kernel launch failed");
+        c.stats.experts += n_exp;
+    });
+}
+
 int submit(void* opaque, uint32_t count, const uint32_t* slots, const float* w, const float* x, char* err, size_t n) {
     if (count < 1) return message("bad submit arguments", err, n);
     return submit_rows(opaque, 1, &count, slots, w, x, err, n);
@@ -340,11 +502,11 @@ int destroy(void** opaque, char* err, size_t n) {
     return rc;
 }
 
-const ernx_api kApi = {sizeof(ernx_api), 3, create, upload, submit, wait, stats, destroy, submit_rows, device,
-                       upload_slot};
+const ernx_api kApi = {sizeof(ernx_api), 4, create, upload, submit, wait, stats, destroy, submit_rows, device,
+                       upload_slot, run_set};
 
 }  // namespace
 
 extern "C" ERNX_EXPORT const ernx_api* ernx_get_api(uint32_t version) {
-    return version >= 1 && version <= 3 ? &kApi : nullptr;   // (version 2: submit_rows and device; 3: upload_slot)
+    return version >= 1 && version <= 4 ? &kApi : nullptr;   // (version 2: submit_rows and device; 3: upload_slot; 4: run_set)
 }
